@@ -209,7 +209,6 @@ def main():
     print("\n" + "=" * 65)
     print("REFERENCE COMPARISON")
     print("=" * 65)
-    
     print(f"Calculated energy:                    {result.energy:.12f} Ha")
 
     print("\nCalculation finished.")

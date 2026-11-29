@@ -220,3 +220,17 @@ def test_solve_poisson_rejects_noninteger_k():
             np.array([-1.0, 0.0, 1.0]),
             k=0.5,
         )
+
+
+def test_poisson_array_cache_keys_use_array_contents():
+    from integrals.poisson import _array_key, _get_poisson_factorization
+
+    rho_nodes = np.array([0.0, 0.4, 1.0])
+    z_nodes = np.array([-1.0, 0.0, 1.0])
+
+    assert _array_key(rho_nodes) == _array_key(rho_nodes.copy())
+    assert _array_key(z_nodes) == _array_key(z_nodes.copy())
+
+    first = _get_poisson_factorization(rho_nodes, z_nodes, 0, 3)
+    second = _get_poisson_factorization(rho_nodes.copy(), z_nodes.copy(), 0, 3)
+    assert first[0] is second[0]

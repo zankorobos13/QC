@@ -139,6 +139,11 @@ def _mesh_quadrature_data(
     result = {
         "nodes": nodes,
         "quadrature": quadrature_data,
+        # Dense quadrature views used by the direct FEM-UHF path.  Keeping
+        # these in the mesh cache avoids Python loops over Gauss points in
+        # every SCF iteration.
+        "shape_values": np.stack([item[0] for item in quadrature_data]),
+        "quadrature_weights": np.stack([item[1] for item in quadrature_data]),
         "n_rho": n_rho,
         "n_z": n_z,
     }
@@ -447,20 +452,11 @@ def _transition_charge(
     q_local = orbital_q.ravel()[nodes]
     s_local = orbital_s.ravel()[nodes]
 
-    charge = 0.0 + 0.0j
-
-    for N, weights in mesh_data["quadrature"]:
-
-        q_value = q_local @ N
-        s_value = s_local @ N
-
-        charge += np.sum(
-            weights
-            * np.conj(q_value)
-            * s_value
-        )
-
-    return charge
+    Nq = mesh_data["shape_values"]
+    Wq = mesh_data["quadrature_weights"]
+    q_value = np.einsum("ei,qi->qe", q_local, Nq, optimize=True)
+    s_value = np.einsum("ei,qi->qe", s_local, Nq, optimize=True)
+    return np.sum(Wq * np.conjugate(q_value) * s_value)
 
 
 def _monopole_boundary_values(
@@ -636,28 +632,14 @@ def assemble_poisson_rhs_from_orbitals(
     s_local = orbital_s.ravel()[nodes]
 
     # The product is formed after interpolating each orbital.
-    local_rhs = np.zeros(
-        (len(nodes), 4),
-        dtype=np.result_type(
-            orbital_q.dtype,
-            orbital_s.dtype,
-            np.float64,
-        ),
+    Nq = mesh_data["shape_values"]
+    Wq = mesh_data["quadrature_weights"]
+    q_value = np.einsum("ei,qi->qe", q_local, Nq, optimize=True)
+    s_value = np.einsum("ei,qi->qe", s_local, Nq, optimize=True)
+    source = np.conjugate(q_value) * s_value
+    local_rhs = 2.0 * np.einsum(
+        "qe,qe,qi->ei", Wq, source, Nq, optimize=True
     )
-
-    for N, weights in mesh_data["quadrature"]:
-
-        q_value = q_local @ N
-        s_value = s_local @ N
-
-        source = np.conj(q_value) * s_value
-
-        local_rhs += (
-            2.0
-            * weights[:, None]
-            * source[:, None]
-            * N[None, :]
-        )
 
     n_total = len(rho_nodes) * len(z_nodes)
 
@@ -843,21 +825,12 @@ def integrate_orbital_pair_potential(
     r_local = orbital_r.ravel()[nodes]
     u_local = potential.ravel()[nodes]
 
-    result = 0.0 + 0.0j
-
-    for N, weights in mesh_data["quadrature"]:
-
-        p_value = p_local @ N
-        r_value = r_local @ N
-        u_value = u_local @ N
-
-        density = np.conj(p_value) * r_value
-
-        result += np.sum(
-            weights
-            * density
-            * u_value
-        )
+    Nq = mesh_data["shape_values"]
+    Wq = mesh_data["quadrature_weights"]
+    p_value = np.einsum("ei,qi->qe", p_local, Nq, optimize=True)
+    r_value = np.einsum("ei,qi->qe", r_local, Nq, optimize=True)
+    u_value = np.einsum("ei,qi->qe", u_local, Nq, optimize=True)
+    result = np.sum(Wq * np.conjugate(p_value) * r_value * u_value)
 
     if not (
         np.iscomplexobj(orbital_p)
