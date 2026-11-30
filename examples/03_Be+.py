@@ -13,17 +13,17 @@ def main():
         Z=4.0,
         n_alpha=1,
         n_beta=2,
-        B=0.0,
+        B=0,
     )
 
     rho_mesh, z_mesh = make_atomic_mesh(
-        n_rho=240,
-        n_z=240,
-        A_rho=1.0,
-        A_z=1.0,
-        b=0.5,
-        t_rho_max=0.99,
-        t_z_max=0.99,
+        n_rho=80,
+        n_z=80,
+        A_rho=2,
+        A_z=2,
+        b=0.01,
+        t_rho_max=0.999,
+        t_z_max=0.999,
     )
 
     rho_nodes = rho_mesh.physical
@@ -43,10 +43,10 @@ def main():
         parity_by_m={0: "even"},
         n_orbitals_alpha=12,
         n_orbitals_beta=12,
-        quadrature_order=8,
+        quadrature_order=12,
         max_iterations=250,
         energy_tolerance=1e-10,
-        gradient_tolerance=1e-6,
+        gradient_tolerance=1e-5,
         initial_step=1.0,
         verbose=True,
     )
