@@ -1,314 +1,292 @@
-
-from dataclasses import dataclass
-
+"""Full-grid UHF with matrix-free nonlocal exchange and signed ACE."""
+from dataclasses import dataclass, field, replace
+from collections import Counter
 import numpy as np
+from scipy.sparse.linalg import ArpackNoConvergence
+from scipy.linalg import eigh
+from grid.mesh import Grid, GridSettings
+from integrals.poisson import Poisson
+from orbitals.basis import Orbital
+from scf.system import Sector, ElectronicSystem, Configuration
+from orbitals.eigensolver import low_eigen, align, orth, _shift
+from orbitals.solver import add_virtuals
+from scf.fock import Fock
+from scf.occupations import magnetic_sectors, occupation_candidates
 
-from scf.density import build_density_matrix
-from scf.fock import build_fock_matrices
-from scf.energy import calculate_electronic_energy
+
+@dataclass(frozen=True)
+class SCFSettings:
+    max_iterations: int = 150
+    energy_tolerance: float = 1e-10
+    residual_tolerance: float = 2e-07
+    damping: float = 0.25
+    poisson_reference: bool = True
+    reference_exponent: float = 1.0
+    verbose: bool = False
+
+    def __post_init__(self):
+        if (
+            not 0 <= self.damping < 1
+            or self.max_iterations < 1
+            or self.energy_tolerance <= 0
+            or self.residual_tolerance <= 0
+            or self.reference_exponent <= 0
+        ):
+            raise ValueError('invalid SCF settings')
+
+
+@dataclass(frozen=True)
+class ConfigurationTrial:
+    """Diagnostic record of one shorthand configuration attempt."""
+
+    configuration: Configuration
+    energy: float | None
+    converged: bool
+    error: str | None = None
 
 
 @dataclass
 class UHFResult:
-    """Result of a UHF-SCF calculation."""
-
-    energy: float
+    system: ElectronicSystem
+    configuration: Configuration
+    grid: Grid
+    poisson: Poisson
+    orbitals: list[Orbital]
+    total_energy: float
     converged: bool
     iterations: int
+    residual: float
+    history: list[tuple[int, float, float, float]] = field(default_factory=list)
+    configuration_trials: list[ConfigurationTrial] = field(default_factory=list)
 
-    orbital_energies_alpha: np.ndarray
-    orbital_energies_beta: np.ndarray
+    @property
+    def energy(self):
+        """Total electronic energy (alias for total_energy)."""
+        return self.total_energy
 
-    coefficients_alpha: np.ndarray
-    coefficients_beta: np.ndarray
+    @property
+    def residual_norm(self):
+        return self.residual
 
-    density_alpha: np.ndarray
-    density_beta: np.ndarray
+    def _counts(self, spin, occupied_only):
+        orbitals = self.occupied if occupied_only else self.orbitals
+        return dict(Counter(o.sector.m for o in orbitals if o.sector.spin == spin))
 
-    fock_alpha: np.ndarray
-    fock_beta: np.ndarray
+    @property
+    def occupations_alpha(self):
+        return self._counts(1, True)
 
-    energy_history: np.ndarray
-    density_error: float
+    @property
+    def occupations_beta(self):
+        return self._counts(-1, True)
 
+    @property
+    def orbital_counts_alpha(self):
+        return self._counts(1, False)
 
-def _diagonalize_by_sector(matrix, basis):
-    """
-    Diagonalize a Hermitian matrix independently in each m sector.
+    @property
+    def orbital_counts_beta(self):
+        return self._counts(-1, False)
 
-    Eigenvectors from different sectors are never mixed.
-    The resulting orbitals are globally sorted by energy.
-    """
+    @property
+    def occupied(self):
+        return [o for o in self.orbitals if o.occupied]
 
-    n = basis.n_orbitals
-    m_values = np.asarray(basis.m_values)
+    @property
+    def binding_energy(self):
+        threshold = sum(
+            (o.sector.m + abs(o.sector.m) + o.sector.spin + 1) * self.system.B / 2
+            for o in self.occupied
+        )
+        return threshold - self.total_energy
 
-    if m_values.shape != (n,):
-        raise ValueError("basis.m_values has an invalid shape.")
+    @property
+    def orbital_energies_alpha(self):
+        return np.array([o.energy for o in self.orbitals if o.sector.spin == 1])
 
-    if not np.all(np.isfinite(m_values)):
-        raise ValueError("basis.m_values contains non-finite values.")
-
-    if not np.all(m_values == np.round(m_values)):
-        raise ValueError("Magnetic quantum numbers must be integers.")
-
-    energies = []
-    coefficients = []
-
-    for m in np.unique(m_values):
-        indices = np.flatnonzero(m_values == m)
-
-        block = matrix[np.ix_(indices, indices)]
-
-        block_energies, block_coefficients = np.linalg.eigh(block)
-
-        for local_index, energy in enumerate(block_energies):
-            vector = np.zeros(n, dtype=np.complex128)
-            vector[indices] = block_coefficients[:, local_index]
-
-            energies.append(energy)
-            coefficients.append(vector)
-
-    energies = np.asarray(energies, dtype=float)
-    coefficients = np.column_stack(coefficients)
-
-    # Global Aufbau ordering across all m sectors.
-    order = np.argsort(energies)
-
-    return energies[order], coefficients[:, order]
+    @property
+    def orbital_energies_beta(self):
+        return np.array([o.energy for o in self.orbitals if o.sector.spin == -1])
 
 
-def _build_initial_orbitals(h_alpha, h_beta, basis):
-    """Construct the initial orbitals from one-electron Hamiltonians."""
+def _initial_occupied(system, grid, occupations, initial):
+    """Use core-Hamiltonian orbitals, or a compatible starting guess."""
+    coefficients = {}
+    for sector, roots in occupations.items():
+        h = grid.hamiltonian(system.Z, system.B, sector.m, sector.spin, sector.parity)
+        _, vectors = low_eigen(h, max(roots) + 1, _shift(system, sector))
+        coefficients[sector] = vectors[:, roots]
+        if initial is not None and sector in initial:
+            if initial[sector].shape == coefficients[sector].shape:
+                coefficients[sector] = orth(initial[sector])
+    return coefficients
 
-    eps_alpha, C_alpha = _diagonalize_by_sector(h_alpha, basis)
-    eps_beta, C_beta = _diagonalize_by_sector(h_beta, basis)
 
-    return eps_alpha, C_alpha, eps_beta, C_beta
+def _update_occupied(system, fock, occupations, coefficients, damping):
+    """Diagonalize the compressed Fock operator and mix occupied subspaces."""
+    updated = {}
+    for sector, roots in occupations.items():
+        old = coefficients[sector]
+        _, vectors = low_eigen(
+            fock.local(sector), max(roots) + 1, _shift(system, sector),
+            fock.compressed(sector, old), old[:, 0],
+        )
+        aligned = align(old, vectors[:, roots])
+        updated[sector] = orth(damping * old + (1 - damping) * aligned)
+    return updated
 
 
-def _density_error(D_new, D_old):
-    """Calculate the RMS Frobenius norm of the density change."""
+def _occupied_orbitals(fock, occupations, coefficients):
+    """Diagonalize Fock within the occupied subspace (no density change)."""
+    orbitals = []
+    for sector, roots in occupations.items():
+        C = coefficients[sector]
+        Y = fock.apply(sector, C)
+        energies, rotation = eigh((C.T @ Y + Y.T @ C) / 2)
+        vectors = C @ rotation
+        for i, root in enumerate(roots):
+            orbitals.append(Orbital(sector, root, float(energies[i]), vectors[:, i], True))
+    return orbitals
 
-    n = D_new.shape[0]
 
-    return float(
-        np.linalg.norm(D_new - D_old) / np.sqrt(n)
+def _run_fixed_uhf(system, configuration, grid, settings, initial=None):
+    """Optimize the occupied subspace for explicit spin/m/parity occupations."""
+    configuration.validate(system)
+    occupations = configuration.occupations()
+    poisson = Poisson(
+        grid, settings.poisson_reference, settings.reference_exponent * system.Z**2,
+    )
+    coefficients = _initial_occupied(system, grid, occupations, initial)
+    history = []
+    previous_energy = np.inf
+    converged = False
+
+    for iteration in range(1, settings.max_iterations + 1):
+        fock = Fock(system, grid, poisson, coefficients)
+        energy = fock.energy()
+        residual = fock.residual()
+        delta_energy = abs(energy - previous_energy)
+        history.append((iteration, energy, delta_energy, residual))
+        if settings.verbose:
+            print(
+                f'SCF {iteration:3d} E={energy:+.12f} '
+                f'dE={delta_energy:.2e} residual={residual:.2e}', flush=True,
+            )
+        if delta_energy < settings.energy_tolerance and residual < settings.residual_tolerance:
+            converged = True
+            break
+        if iteration == settings.max_iterations:
+            break
+        coefficients = _update_occupied(
+            system, fock, occupations, coefficients, settings.damping,
+        )
+        previous_energy = energy
+
+    orbitals = _occupied_orbitals(fock, occupations, coefficients)
+    return UHFResult(
+        system, configuration, grid, poisson, orbitals, energy,
+        converged, iteration, residual, history,
     )
 
 
 def run_uhf(
-    system,
-    basis,
-    g,
-    max_iterations=100,
-    energy_tolerance=1e-10,
-    density_tolerance=1e-8,
-    damping=0.0,
-):
+    system: ElectronicSystem,
+    grid: GridSettings | Grid = GridSettings(),
+    m_values=None,
+    *,
+    occupations_alpha=None,
+    occupations_beta=None,
+    parity_by_m=None,
+    n_orbitals_alpha: int | None = None,
+    n_orbitals_beta: int | None = None,
+    max_iterations=None,
+    energy_tolerance=None,
+    residual_tolerance=None,
+    damping=None,
+    verbose=None,
+    configuration: Configuration | None = None,
+    settings: SCFSettings = SCFSettings(),
+    virtual_sectors=None,
+    initial=None,
+    max_candidates=1000,
+) -> UHFResult:
+    """Full-grid UHF; explicit configuration or magnetic-sector API.
+
+    Omitted occupations mean search all populations for the given spin counts.
+    A dictionary {m: count} fixes that spin's magnetic occupations. Both z
+    parities are allowed unless restricted by parity_by_m. Only lowest
+    contiguous roots of each sector are searched. This is a finite search.
+    n_orbitals_alpha/beta count occupied plus virtual orbitals AFTER SCF.
+    Direct SCF keyword overrides are optional; explicit configuration is keyword-only.
     """
-    Perform an unrestricted Hartree-Fock SCF calculation.
+    overrides = dict(max_iterations=max_iterations, energy_tolerance=energy_tolerance,
+                     residual_tolerance=residual_tolerance, damping=damping, verbose=verbose)
+    settings = replace(settings, **{k: v for k, v in overrides.items() if v is not None})
+    mesh = grid if isinstance(grid, Grid) else Grid(grid)
+    if configuration is None:
+        if m_values is None:
+            raise ValueError('specify m_values or an explicit configuration')
+        sectors = magnetic_sectors(m_values, parity_by_m)
+        candidates = occupation_candidates(system, sectors, occupations_alpha,
+                                          occupations_beta, max_candidates)
+        if initial is not None and len(candidates) != 1:
+            raise ValueError('initial orbitals require a unique configuration')
+        if virtual_sectors is None:
+            virtual_sectors = sectors
+        if len(candidates) == 1:
+            result = _run_fixed_uhf(system, candidates[0], mesh, settings, initial)
+            result.configuration_trials = [ConfigurationTrial(
+                result.configuration, result.total_energy, result.converged,
+                None if result.converged else 'SCF not converged')]
+        else:
+            result = _choose_configuration(system, candidates, mesh, settings)
+    else:
+        if any(x is not None for x in (m_values, occupations_alpha, occupations_beta, parity_by_m)):
+            raise ValueError('configuration and magnetic-sector inputs are mutually exclusive')
+        configuration.validate(system)
+        if configuration.is_explicit:
+            result = _run_fixed_uhf(system, configuration, mesh, settings, initial)
+        else:
+            if initial is not None:
+                raise ValueError('initial orbitals require an explicit configuration')
+            result = _resolve_configuration(system, configuration, mesh, settings)
 
-    Parameters
-    ----------
-    system : ElectronicSystem
-        Electronic system configuration.
-
-    basis : OrbitalBasis
-        Orthonormal spatial orbital basis.
-
-    g : ndarray, shape (n, n, n, n)
-        Two-electron Coulomb integrals.
-
-    max_iterations : int
-        Maximum number of SCF iterations.
-
-    energy_tolerance : float
-        Convergence threshold for total energy.
-
-    density_tolerance : float
-        Convergence threshold for density matrices.
-
-    damping : float
-        Density damping parameter in [0, 1).
-
-        D_new = (1 - damping) * D_candidate + damping * D_old
-
-    Returns
-    -------
-    UHFResult
-        SCF energy, orbitals, densities, Fock matrices and convergence data.
-    """
-
-    if isinstance(max_iterations, bool) or not isinstance(
-        max_iterations, (int, np.integer)
-    ):
-        raise TypeError("max_iterations must be an integer.")
-
-    if max_iterations < 1:
-        raise ValueError("max_iterations must be positive.")
-
-    if not np.isfinite(energy_tolerance) or energy_tolerance <= 0:
-        raise ValueError("energy_tolerance must be positive and finite.")
-
-    if not np.isfinite(density_tolerance) or density_tolerance <= 0:
-        raise ValueError("density_tolerance must be positive and finite.")
-
-    if not np.isfinite(damping) or not 0.0 <= damping < 1.0:
-        raise ValueError("damping must satisfy 0 <= damping < 1.")
-
-    system.validate_basis(basis)
-
-    n = basis.n_orbitals
-
-    g = np.asarray(g, dtype=np.complex128)
-
-    if g.shape != (n, n, n, n):
-        raise ValueError(
-            f"Expected Coulomb tensor shape {(n, n, n, n)}, "
-            f"got {g.shape}."
+    if n_orbitals_alpha is not None or n_orbitals_beta is not None:
+        if not result.converged:
+            raise RuntimeError('SCF not converged; refusing virtual orbitals')
+        add_virtuals(
+            result, n_orbitals_alpha, n_orbitals_beta,
+            virtual_sectors, settings.residual_tolerance,
         )
+    return result
 
-    if not np.all(np.isfinite(g)):
-        raise ValueError("Coulomb tensor contains non-finite values.")
 
-    # Spin-dependent one-electron Hamiltonians.
-    h_alpha, h_beta = system.get_one_electron_matrices(basis)
+def _resolve_configuration(system, configuration, grid, settings):
+    return _choose_configuration(system, configuration.candidates(), grid, settings)
 
-    # Initial guess: occupied eigenvectors of the one-electron Hamiltonians.
-    (
-        eps_alpha,
-        C_alpha,
-        eps_beta,
-        C_beta,
-    ) = _build_initial_orbitals(h_alpha, h_beta, basis)
 
-    D_alpha = build_density_matrix(C_alpha, system.n_alpha)
-    D_beta = build_density_matrix(C_beta, system.n_beta)
+def _choose_configuration(system, candidates, grid, settings):
+    """Keep only the best converged result in memory; report every attempt."""
+    best = None
+    trials = []
+    for candidate in candidates:
+        if settings.verbose:
+            print(f'Trying {candidate}', flush=True)
+        try:
+            result = _run_fixed_uhf(system, candidate, grid, settings)
+        except (RuntimeError, ValueError, ArpackNoConvergence, np.linalg.LinAlgError) as exc:
+            trials.append(ConfigurationTrial(candidate, None, False, str(exc)))
+            continue
+        trials.append(ConfigurationTrial(
+            candidate, result.total_energy, result.converged,
+            None if result.converged else 'SCF not converged',
+        ))
+        if result.converged and np.isfinite(result.total_energy):
+            if best is None or result.total_energy < best.total_energy:
+                best = result
+    if best is None:
+        raise RuntimeError(f'No converged shorthand configuration: {trials}')
+    best.configuration_trials = trials
+    return best
 
-    energy_history = []
-    previous_energy = None
 
-    converged = False
-    density_error = np.inf
-
-    F_alpha = h_alpha.copy()
-    F_beta = h_beta.copy()
-
-    for iteration in range(1, max_iterations + 1):
-
-        # 1. Build Fock matrices from current densities.
-        (
-            F_alpha,
-            F_beta,
-            _,
-            _,
-            _,
-        ) = build_fock_matrices(
-            h_alpha,
-            h_beta,
-            g,
-            D_alpha,
-            D_beta,
-        )
-
-        # 2. Solve the alpha and beta Roothaan equations.
-        eps_alpha, C_alpha = _diagonalize_by_sector(
-            F_alpha, basis
-        )
-
-        eps_beta, C_beta = _diagonalize_by_sector(
-            F_beta, basis
-        )
-
-        # 3. Construct candidate density matrices.
-        D_alpha_candidate = build_density_matrix(
-            C_alpha,
-            system.n_alpha,
-        )
-
-        D_beta_candidate = build_density_matrix(
-            C_beta,
-            system.n_beta,
-        )
-
-        # 4. Apply density damping, if requested.
-        D_alpha_new = (
-            (1.0 - damping) * D_alpha_candidate
-            + damping * D_alpha
-        )
-
-        D_beta_new = (
-            (1.0 - damping) * D_beta_candidate
-            + damping * D_beta
-        )
-
-        density_error = max(
-            _density_error(D_alpha_new, D_alpha),
-            _density_error(D_beta_new, D_beta),
-        )
-
-        # 5. Rebuild Fock matrices for the updated densities.
-        (
-            F_alpha_new,
-            F_beta_new,
-            _,
-            _,
-            _,
-        ) = build_fock_matrices(
-            h_alpha,
-            h_beta,
-            g,
-            D_alpha_new,
-            D_beta_new,
-        )
-
-        # 6. Calculate the energy using mutually consistent
-        #    densities and Fock matrices.
-        energy = calculate_electronic_energy(
-            h_alpha,
-            h_beta,
-            F_alpha_new,
-            F_beta_new,
-            D_alpha_new,
-            D_beta_new,
-        )
-
-        energy_history.append(energy)
-
-        if previous_energy is not None:
-            energy_error = abs(energy - previous_energy)
-
-            if (
-                energy_error < energy_tolerance
-                and density_error < density_tolerance
-            ):
-                converged = True
-
-        # 7. Update densities and Fock matrices.
-        D_alpha = D_alpha_new
-        D_beta = D_beta_new
-
-        F_alpha = F_alpha_new
-        F_beta = F_beta_new
-
-        previous_energy = energy
-
-        if converged:
-            break
-
-    return UHFResult(
-        energy=energy,
-        converged=converged,
-        iterations=iteration,
-        orbital_energies_alpha=eps_alpha,
-        orbital_energies_beta=eps_beta,
-        coefficients_alpha=C_alpha,
-        coefficients_beta=C_beta,
-        density_alpha=D_alpha,
-        density_beta=D_beta,
-        fock_alpha=F_alpha,
-        fock_beta=F_beta,
-        energy_history=np.asarray(energy_history),
-        density_error=density_error,
-    )

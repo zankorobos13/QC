@@ -1,174 +1,72 @@
+"""Matrix-free UHF Fock operator, total energy and exchange compression."""
 
 import numpy as np
+from scipy import sparse as sp
+from scipy.linalg import eigh
+from scf.density import build_density
+from scf.energy import calculate_electronic_energy
 
 
-def _validate_matrix(matrix, shape, name, tolerance=1e-10):
-    matrix = np.asarray(matrix, dtype=np.complex128)
+class Fock:
+    """Frozen Fock operator F = h + J - K for a set of occupied orbitals.
 
-    if matrix.shape != shape:
-        raise ValueError(
-            f"{name} must have shape {shape}, got {matrix.shape}."
-        )
-
-    if not np.all(np.isfinite(matrix)):
-        raise ValueError(f"{name} contains non-finite values.")
-
-    if not np.allclose(
-        matrix,
-        matrix.conj().T,
-        atol=tolerance,
-        rtol=0.0,
-    ):
-        raise ValueError(f"{name} must be Hermitian.")
-
-    return matrix
-
-
-def build_coulomb_exchange(
-    g,
-    D_alpha,
-    D_beta,
-    hermiticity_tolerance=1e-9,
-):
-    """
-    Build Coulomb and exchange matrices for UHF.
-
-    Integral convention
-    -------------------
-    g[p, q, r, s] = <p q | 1/r12 | r s>
-
-    Density convention
-    ------------------
-    D[p, q] = sum_i C[p, i] * conj(C[q, i])
-
-    Returns
-    -------
-    J : ndarray
-        Coulomb matrix.
-
-    K_alpha : ndarray
-        Alpha-spin exchange matrix.
-
-    K_beta : ndarray
-        Beta-spin exchange matrix.
+    Each column of ``occupied[sector]`` is an orthonormal weighted grid
+    vector q = sqrt(2w) u. The Poisson engine is shared by all sectors.
     """
 
-    g = np.asarray(g, dtype=np.complex128)
+    def __init__(self, system, grid, poisson, occupied):
+        self.system = system
+        self.grid = grid
+        self.poisson = poisson
+        self.occupied = occupied
+        self._local = {}
+        density = build_density(grid, occupied)
+        self.J = poisson.solve(density, 0, 1)
 
-    if g.ndim != 4:
-        raise ValueError("g must be a four-dimensional tensor.")
+    def local(self, s):
+        """Sparse local part h + J, cached separately for each sector."""
+        if s not in self._local:
+            h = self.grid.hamiltonian(self.system.Z, self.system.B, s.m, s.spin, s.parity)
+            self._local[s] = h + sp.diags(self.J, format='csc')
+        return self._local[s]
 
-    n = g.shape[0]
+    def exchange(self, s, X):
+        """Apply K to one vector or a block; exchange acts only at equal spin."""
+        X = np.asarray(X)
+        one_vector = X.ndim == 1
+        if one_vector:
+            X = X[:, None]
+        Y = np.zeros_like(X)
+        for occupied_sector, C in self.occupied.items():
+            if occupied_sector.spin != s.spin:
+                continue
+            k = abs(occupied_sector.m - s.m)
+            parity = occupied_sector.parity * s.parity
+            for c in C.T:
+                for j, x in enumerate(X.T):
+                    Y[:, j] += c * self.poisson.pair(c, x, k, parity)
+        return Y[:, 0] if one_vector else Y
 
-    if g.shape != (n, n, n, n):
-        raise ValueError("g must have shape (n, n, n, n).")
+    def apply(self, s, X):
+        return self.local(s) @ X - self.exchange(s, X)
 
-    if not np.all(np.isfinite(g)):
-        raise ValueError("g contains non-finite values.")
+    def compressed(self, s, X):
+        """Signed ACE approximation to -K, exact on the retained subspace."""
+        K = self.exchange(s, X)
+        matrix = (X.T @ K + K.T @ X) / 2
+        eigenvalues, vectors = eigh(matrix)
+        threshold = max(1e-12, np.max(np.abs(eigenvalues), initial=0) * 1e-11)
+        keep = np.abs(eigenvalues) > threshold
+        W = K @ vectors[:, keep] / np.sqrt(np.abs(eigenvalues[keep]))
+        return (W, -np.sign(eigenvalues[keep]))
 
-    expected_shape = (n, n)
+    def energy(self):
+        return calculate_electronic_energy(self)
 
-    D_alpha = _validate_matrix(
-        D_alpha, expected_shape, "D_alpha"
-    )
-    D_beta = _validate_matrix(
-        D_beta, expected_shape, "D_beta"
-    )
-
-    if not np.isfinite(hermiticity_tolerance) or (
-        hermiticity_tolerance <= 0
-    ):
-        raise ValueError(
-            "hermiticity_tolerance must be positive and finite."
-        )
-
-    D_total = D_alpha + D_beta
-
-    # J[a, b] = sum_rs D_total[r, s] * g[a, r, b, s]
-    J = np.einsum(
-        "rs,arbs->ab",
-        D_total,
-        g,
-        optimize=True,
-    )
-
-    # K[a, b] = sum_rs D[r, s] * g[a, s, r, b]
-    K_alpha = np.einsum(
-        "rs,asrb->ab",
-        D_alpha,
-        g,
-        optimize=True,
-    )
-
-    K_beta = np.einsum(
-        "rs,asrb->ab",
-        D_beta,
-        g,
-        optimize=True,
-    )
-
-    # Remove numerical anti-Hermitian noise.
-    J = 0.5 * (J + J.conj().T)
-    K_alpha = 0.5 * (K_alpha + K_alpha.conj().T)
-    K_beta = 0.5 * (K_beta + K_beta.conj().T)
-
-    return J, K_alpha, K_beta
-
-
-def build_fock_matrices(
-    h_alpha,
-    h_beta,
-    g,
-    D_alpha,
-    D_beta,
-    hermiticity_tolerance=1e-9,
-):
-    """
-    Build alpha- and beta-spin Fock matrices.
-
-    F_alpha = h_alpha + J - K_alpha
-    F_beta  = h_beta  + J - K_beta
-
-    Returns
-    -------
-    F_alpha, F_beta, J, K_alpha, K_beta
-    """
-
-    h_alpha = np.asarray(h_alpha, dtype=np.complex128)
-    h_beta = np.asarray(h_beta, dtype=np.complex128)
-
-    if h_alpha.ndim != 2 or h_alpha.shape[0] != h_alpha.shape[1]:
-        raise ValueError("h_alpha must be a square matrix.")
-
-    n = h_alpha.shape[0]
-    expected_shape = (n, n)
-
-    h_alpha = _validate_matrix(
-        h_alpha,
-        expected_shape,
-        "h_alpha",
-        hermiticity_tolerance,
-    )
-
-    h_beta = _validate_matrix(
-        h_beta,
-        expected_shape,
-        "h_beta",
-        hermiticity_tolerance,
-    )
-
-    J, K_alpha, K_beta = build_coulomb_exchange(
-        g,
-        D_alpha,
-        D_beta,
-        hermiticity_tolerance,
-    )
-
-    F_alpha = h_alpha + J - K_alpha
-    F_beta = h_beta + J - K_beta
-
-    # Enforce Hermiticity against numerical noise.
-    F_alpha = 0.5 * (F_alpha + F_alpha.conj().T)
-    F_beta = 0.5 * (F_beta + F_beta.conj().T)
-
-    return F_alpha, F_beta, J, K_alpha, K_beta
+    def residual(self):
+        """Maximum sector norm of the occupied/virtual Fock coupling."""
+        residuals = []
+        for s, C in self.occupied.items():
+            Y = self.apply(s, C)
+            residuals.append(np.linalg.norm(Y - C @ (C.T @ Y)))
+        return float(max(residuals))

@@ -1,209 +1,95 @@
+"""One- and two-electron integrals in the canonical UHF spin-orbital basis.
+
+Physicist convention: g[p,q,r,s] = <pq|1/r12|rs>. The integrals use
+exactly the same discrete operators as the self-consistent UHF calculation.
+"""
+from functools import lru_cache
 
 import numpy as np
 
-from integrals.poisson import (
-    solve_poisson_orbital_pair,
-    integrate_orbital_pair_potential,
-)
+from integrals.coulomb import allowed_transition, transition_potential, contract_potential
+from orbitals.basis import OrbitalBasis, build_orbital_basis
 
 
-def build_coulomb_tensor(
-    basis,
-    psi_arr,
-    rho_nodes,
-    z_nodes,
-    quadrature_order=8,
-    symmetry_tolerance=1e-10,
-):
-    """
-    Build the full two-electron Coulomb integral tensor.
+class IntegralEngine:
+    """On-demand integral provider; cache potentials instead of the full tensor."""
 
-    Convention:
+    def __init__(self, result, cache_size=128):
+        self.basis = result if isinstance(result, OrbitalBasis) else build_orbital_basis(result)
+        self.result = self.basis.result
+        self.orbitals = self.basis.orbitals
+        self.n = len(self.orbitals)
+        self._potential = lru_cache(maxsize=cache_size)(self._make_potential)
 
-        g[p,q,r,s] = <pq|1/r12|rs>
+    def _make_potential(self, q, s):
+        return transition_potential(self.result.poisson, self.orbitals[q], self.orbitals[s])
 
-    The magnetic selection rule is:
+    def one(self, p, q):
+        """h[p,q] including the spin Zeeman term."""
+        a, b = self.orbitals[p], self.orbitals[q]
+        if a.sector != b.sector:
+            return 0.0
+        sector = a.sector
+        system = self.result.system
+        h = self.result.grid.hamiltonian(system.Z, system.B, sector.m,
+                                         sector.spin, sector.parity)
+        return float(a.q @ h @ b.q)
 
-        m[p] - m[r] + m[q] - m[s] = 0
+    def two(self, p, q, r, s):
+        """Coulomb integral, with exact spin and spatial selection rules."""
+        a, b, c, d = [self.orbitals[i] for i in (p, q, r, s)]
+        if not allowed_transition(a, b, c, d):
+            return 0.0
+        return contract_potential(a, c, self._potential(*sorted((q, s))))
 
-    Poisson potentials are calculated once per unique unordered
-    orbital pair and reused for all compatible integrals.
-    """
+    def antisym(self, p, q, r, s):
+        return self.two(p, q, r, s) - self.two(p, q, s, r)
 
-    m_values = np.asarray(basis.m_values)
-    psi_arr = np.asarray(psi_arr)
-    rho_nodes = np.asarray(rho_nodes, dtype=float)
-    z_nodes = np.asarray(z_nodes, dtype=float)
+    def determinant_energy(self, occ=None):
+        """Energy of a determinant in this orbital basis."""
+        if occ is None:
+            occ = self.basis.occupied_indices
+        occ = tuple(occ)
+        one_electron = sum(self.one(i, i) for i in occ)
+        two_electron = 0.5 * sum(self.antisym(i, j, i, j) for i in occ for j in occ)
+        return one_electron + two_electron
 
-    n_orbitals = basis.n_orbitals
+    def one_electron_matrix(self):
+        return np.array([[self.one(i, j) for j in range(self.n)] for i in range(self.n)])
 
-    # ---------------------------------------------------------
-    # Validate input
-    # ---------------------------------------------------------
+    def coulomb_tensor(self, max_bytes=512 * 1024 ** 2):
+        if 8 * self.n ** 4 > max_bytes:
+            raise MemoryError('dense integrals exceed limit; use on-demand engine')
+        g = np.zeros((self.n,) * 4)
+        for p, q, r, s in np.ndindex(g.shape):
+            g[p, q, r, s] = self.two(p, q, r, s)
+        return g
 
-    if m_values.shape != (n_orbitals,):
-        raise ValueError(
-            "basis.m_values must contain one m value per orbital."
+    def dense(self, max_bytes=512 * 1024 ** 2):
+        if 8 * (self.n ** 4 + self.n ** 2) > max_bytes:
+            raise MemoryError('dense integrals exceed limit; use on-demand engine')
+        return self.one_electron_matrix(), self.coulomb_tensor(max_bytes)
+
+    def export(self, path, max_bytes=512 * 1024 ** 2):
+        h, g = self.dense(max_bytes)
+        np.savez_compressed(
+            path, h=h, g=g,
+            spin=self.basis.spin_values,
+            m=self.basis.m_values,
+            parity=np.array([o.sector.parity for o in self.orbitals]),
+            occupied=np.array([o.occupied for o in self.orbitals]),
+            orbital_energies=self.basis.energies,
+            n_alpha=self.result.system.n_alpha,
+            n_beta=self.result.system.n_beta,
+            energy=self.result.total_energy,
         )
 
-    if not np.all(np.equal(m_values, np.rint(m_values))):
-        raise ValueError("Magnetic quantum numbers must be integers.")
 
-    m_values = m_values.astype(int)
+def build_one_electron_matrix(basis):
+    """Project the discrete one-electron Hamiltonian onto a UHF basis."""
+    return IntegralEngine(basis).one_electron_matrix()
 
-    expected_shape = (
-        n_orbitals,
-        len(rho_nodes),
-        len(z_nodes),
-    )
 
-    if psi_arr.shape != expected_shape:
-        raise ValueError(
-            f"Expected psi_arr shape {expected_shape}, "
-            f"got {psi_arr.shape}."
-        )
-
-    if not np.all(np.isfinite(psi_arr)):
-        raise ValueError("psi_arr contains non-finite values.")
-
-    if not isinstance(quadrature_order, (int, np.integer)):
-        raise TypeError("quadrature_order must be an integer.")
-
-    if quadrature_order <= 0:
-        raise ValueError("quadrature_order must be positive.")
-
-    if not np.isfinite(symmetry_tolerance) or symmetry_tolerance < 0:
-        raise ValueError("symmetry_tolerance must be non-negative.")
-
-    max_imaginary = np.max(np.abs(np.imag(psi_arr)))
-
-    if max_imaginary > symmetry_tolerance:
-        raise ValueError(
-            "The radial orbitals are complex. "
-            "Real-orbital permutation symmetries cannot be used."
-        )
-
-    psi_arr = np.asarray(np.real(psi_arr), dtype=np.float64)
-
-    # ---------------------------------------------------------
-    # Generate unordered orbital pairs grouped by |delta_m|
-    # ---------------------------------------------------------
-
-    pair_groups = {}
-
-    for p in range(n_orbitals):
-        for r in range(p, n_orbitals):
-
-            k = abs(m_values[p] - m_values[r])
-
-            pair_groups.setdefault(k, []).append((p, r))
-
-    # ---------------------------------------------------------
-    # Precompute one Poisson potential per unique pair.
-    #
-    # For real radial orbitals:
-    #
-    #   psi_p * psi_r = psi_r * psi_p
-    #
-    # The radial Poisson equation depends on k^2, so both
-    # orientations of an unordered pair use the same potential.
-    # ---------------------------------------------------------
-
-    potentials = {}
-
-    for k, pairs in pair_groups.items():
-
-        for q, s in pairs:
-
-            potentials[(q, s)] = solve_poisson_orbital_pair(
-                orbital_q=psi_arr[q],
-                orbital_s=psi_arr[s],
-                rho_nodes=rho_nodes,
-                z_nodes=z_nodes,
-                k=k,
-                quadrature_order=quadrature_order,
-            )
-
-    # ---------------------------------------------------------
-    # Allocate full tensor
-    # ---------------------------------------------------------
-
-    g = np.zeros(
-        (n_orbitals,) * 4,
-        dtype=np.float64,
-    )
-
-    # ---------------------------------------------------------
-    # Calculate integrals using precomputed potentials
-    # ---------------------------------------------------------
-
-    for k, pairs in pair_groups.items():
-
-        for ia, (p, r) in enumerate(pairs):
-
-            delta_pr = m_values[p] - m_values[r]
-
-            for q, s in pairs[ia:]:
-
-                delta_qs = m_values[q] - m_values[s]
-
-                # Orient the second pair to satisfy:
-                # delta_pr + delta_qs = 0.
-                if delta_pr + delta_qs == 0:
-                    q0, s0 = q, s
-                else:
-                    q0, s0 = s, q
-
-                # The potential is invariant under pair reversal
-                # for real radial orbitals.
-                potential_qs = potentials[(q, s)]
-
-                value = integrate_orbital_pair_potential(
-                    orbital_p=psi_arr[p],
-                    orbital_r=psi_arr[r],
-                    potential=potential_qs,
-                    rho_nodes=rho_nodes,
-                    z_nodes=z_nodes,
-                    quadrature_order=quadrature_order,
-                )
-
-                value = complex(value)
-
-                if abs(value.imag) > symmetry_tolerance:
-                    raise ValueError(
-                        f"Unexpected imaginary part in "
-                        f"g[{p},{q0},{r},{s0}]: {value.imag}"
-                    )
-
-                value = value.real
-
-                # -------------------------------------------------
-                # Apply permutation symmetries
-                # -------------------------------------------------
-
-                if k == 0:
-
-                    permutations = (
-                        (p, q0, r, s0),
-                        (r, q0, p, s0),
-                        (p, s0, r, q0),
-                        (r, s0, p, q0),
-                        (q0, p, s0, r),
-                        (q0, r, s0, p),
-                        (s0, p, q0, r),
-                        (s0, r, q0, p),
-                    )
-
-                else:
-
-                    permutations = (
-                        (p, q0, r, s0),
-                        (q0, p, s0, r),
-                        (r, s0, p, q0),
-                        (s0, r, q0, p),
-                    )
-
-                for indices in permutations:
-                    g[indices] = value
-
-    return g
+def build_coulomb_tensor(basis, max_bytes=512 * 1024 ** 2):
+    """Build the full spin-orbital tensor after SCF, for small CI bases only."""
+    return IntegralEngine(basis).coulomb_tensor(max_bytes=max_bytes)

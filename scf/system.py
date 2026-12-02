@@ -1,52 +1,34 @@
-from dataclasses import dataclass
+"""Physical inputs and explicit or shorthand electronic configurations."""
 
-import numpy as np
+from collections import Counter
+from dataclasses import dataclass
+from itertools import product
+from math import isfinite
+from numbers import Integral
+from typing import TypeAlias
+
+B0 = 235050.0
+OrbitalLabel: TypeAlias = tuple[int, int, int]  # m, z parity, root
+Occupation: TypeAlias = int | OrbitalLabel
 
 
 @dataclass(frozen=True)
 class ElectronicSystem:
-    """
-    Electronic system configuration for UHF-SCF.
-
-    Parameters
-    ----------
-    Z : int or float
-        Nuclear charge.
-
-    n_alpha : int
-        Number of alpha-spin electrons.
-
-    n_beta : int
-        Number of beta-spin electrons.
-
-    B : float
-        Magnetic field along the z axis, in atomic units.
-    """
-
     Z: float
     n_alpha: int
     n_beta: int
     B: float = 0.0
 
     def __post_init__(self):
-        if not np.isfinite(self.Z) or self.Z <= 0:
-            raise ValueError("Z must be positive and finite.")
-
-        if isinstance(self.n_alpha, bool) or not isinstance(
-            self.n_alpha, (int, np.integer)
+        if (
+            not (isfinite(self.Z) and isfinite(self.B))
+            or self.Z <= 0
+            or self.B < 0
+            or not all(isinstance(n, Integral) and not isinstance(n, bool) and n >= 0
+                       for n in (self.n_alpha, self.n_beta))
+            or self.n_alpha + self.n_beta < 1
         ):
-            raise TypeError("n_alpha must be an integer.")
-
-        if isinstance(self.n_beta, bool) or not isinstance(
-            self.n_beta, (int, np.integer)
-        ):
-            raise TypeError("n_beta must be an integer.")
-
-        if self.n_alpha < 0 or self.n_beta < 0:
-            raise ValueError("Electron counts cannot be negative.")
-
-        if not np.isfinite(self.B):
-            raise ValueError("B must be finite.")
+            raise ValueError('invalid system')
 
     @property
     def n_electrons(self):
@@ -54,62 +36,124 @@ class ElectronicSystem:
 
     @property
     def multiplicity_projection(self):
-        return 0.5 * (self.n_alpha - self.n_beta)
+        return (self.n_alpha - self.n_beta) / 2
 
-    def validate_basis(self, basis):
-        """
-        Check whether the electronic configuration fits the basis.
-        """
+    @classmethod
+    def from_tesla(cls, Z, B, n_alpha, n_beta):
+        return cls(Z=Z, B=B / B0, n_alpha=n_alpha, n_beta=n_beta)
 
-        if not hasattr(basis, "n_orbitals"):
-            raise TypeError("Invalid orbital basis.")
 
-        n_orbitals = basis.n_orbitals
+@dataclass(frozen=True, order=True)
+class Sector:
+    spin: int
+    m: int
+    parity: int = 1
 
-        if self.n_alpha > n_orbitals:
-            raise ValueError(
-                "Not enough spatial orbitals for alpha electrons."
-            )
+    def __post_init__(self):
+        if self.spin not in (-1, 1) or self.parity not in (-1, 1) or (not isinstance(self.m, int)):
+            raise ValueError('invalid sector')
 
-        if self.n_beta > n_orbitals:
-            raise ValueError(
-                "Not enough spatial orbitals for beta electrons."
-            )
 
-    def get_one_electron_matrices(self, basis):
-        """
-        Construct spin-dependent one-electron Hamiltonians.
+def _normalize_labels(items):
+    """Keep the old tuple notation; also accept scalar m and lists."""
+    if isinstance(items, int):
+        items = (items,)
+    return tuple((item if isinstance(item, int) else tuple(item) for item in items))
 
-        The spatial Hamiltonian already contains the orbital
-        magnetic contribution. The spin Zeeman term is added here:
 
-            h_alpha = h + B/2 * I
-            h_beta  = h - B/2 * I
+def _explicit_occupations(alpha, beta):
+    result = {}
+    for spin, items in ((1, alpha), (-1, beta)):
+        for m, parity, root in items:
+            sector = Sector(spin, m, parity)
+            if not isinstance(root, int) or root < 0 or root in result.get(sector, []):
+                raise ValueError('duplicate/negative root')
+            result.setdefault(sector, []).append(root)
+    return {sector: sorted(roots) for sector, roots in result.items()}
 
-        The spatial basis is assumed to be orthonormal.
-        """
 
-        self.validate_basis(basis)
+def _spin_candidates(items):
+    """Enumerate parity counts at fixed m, occupying the lowest free roots.
 
-        h = np.asarray(basis.hamiltonian, dtype=np.complex128)
+    Explicit labels are preserved; an integer label reserves one additional
+    orbital of that m. Repeated m is allowed, but duplicate spin orbitals are not.
+    """
+    fixed = tuple((item for item in items if not isinstance(item, int)))
+    counts = Counter((item for item in items if isinstance(item, int)))
+    if not counts:
+        yield fixed
+        return
+    groups = list(counts.items())
+    reserved = set(fixed)
+    for even_counts in product(*(range(count, -1, -1) for _, count in groups)):
+        additional = []
+        for (m, count), n_even in zip(groups, even_counts):
+            for parity, n_needed in ((1, n_even), (-1, count - n_even)):
+                root = 0
+                while n_needed:
+                    label = (m, parity, root)
+                    if label not in reserved:
+                        additional.append(label)
+                        n_needed -= 1
+                    root += 1
+        yield (fixed + tuple(additional))
 
-        expected_shape = (basis.n_orbitals, basis.n_orbitals)
 
-        if h.shape != expected_shape:
-            raise ValueError(
-                f"Expected Hamiltonian shape {expected_shape}, "
-                f"got {h.shape}."
-            )
+@dataclass(frozen=True)
+class Configuration:
+    """Electron occupations per spin.
 
-        if not np.all(np.isfinite(h)):
-            raise ValueError("Hamiltonian contains non-finite values.")
+    Entries may be explicit (m, parity, root) or simply m. Integer entries
+    request an SCF search over parity populations, with lowest free roots in
+    each sector. They do not impose an even parity or a specific excited root.
+    """
 
-        if not np.allclose(h, h.conj().T, atol=1e-10):
-            raise ValueError("Hamiltonian must be Hermitian.")
+    alpha: tuple[Occupation, ...] = ()
+    beta: tuple[Occupation, ...] = ()
 
-        identity = np.eye(basis.n_orbitals, dtype=np.complex128)
+    def __post_init__(self):
+        object.__setattr__(self, 'alpha', _normalize_labels(self.alpha))
+        object.__setattr__(self, 'beta', _normalize_labels(self.beta))
 
-        h_alpha = h + 0.5 * self.B * identity
-        h_beta = h - 0.5 * self.B * identity
+    @property
+    def is_explicit(self) -> bool:
+        return all((not isinstance(item, int) for item in (*self.alpha, *self.beta)))
 
-        return h_alpha, h_beta
+    def occupations(self):
+        if not self.is_explicit:
+            raise ValueError('shorthand configuration must be resolved by run_uhf or candidates()')
+        return _explicit_occupations(self.alpha, self.beta)
+
+    def validate(self, sys):
+        if (len(self.alpha), len(self.beta)) != (sys.n_alpha, sys.n_beta):
+            raise ValueError('electron counts differ')
+        # Validate explicit labels even in a mixed configuration.
+        _explicit_occupations(
+            (item for item in self.alpha if not isinstance(item, int)),
+            (item for item in self.beta if not isinstance(item, int)),
+        )
+
+    def candidates(self):
+        """Yield explicit configurations with the requested m populations."""
+        _explicit_occupations(
+            (item for item in self.alpha if not isinstance(item, int)),
+            (item for item in self.beta if not isinstance(item, int)),
+        )
+        for alpha in _spin_candidates(self.alpha):
+            for beta in _spin_candidates(self.beta):
+                yield Configuration(alpha, beta)
+
+    @property
+    def M(self):
+        return sum((item if isinstance(item, int) else item[0] for item in (*self.alpha, *self.beta)))
+
+    @property
+    def Sz(self):
+        return (len(self.alpha) - len(self.beta)) / 2
+
+
+BE_PLUS = {
+    '1s2_2s': Configuration(((0, 1, 0),), ((0, 1, 0), (0, 1, 1))),
+    '1s2_2p-1': Configuration(((0, 1, 0),), ((0, 1, 0), (-1, 1, 0))),
+    '1s_2p-1_3d-2': Configuration((), ((0, 1, 0), (-1, 1, 0), (-2, 1, 0))),
+}

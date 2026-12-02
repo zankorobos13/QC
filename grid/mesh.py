@@ -1,116 +1,132 @@
-import numpy as np
+"""Atomic grid geometry: midpoint nodes, Jacobians, weights and boundaries."""
 from dataclasses import dataclass
+from numbers import Integral
+import numpy as np
+from operators.coefficients import midpoint_weights
+from operators.finite_difference import build_laplacian
+from operators.hamiltonian import build_hamiltonian
 
 
-@dataclass
-class Mesh1D:
-    """One-dimensional Atomic Poisson mesh."""
+@dataclass(frozen=True)
+class GridSettings:
+    n_rho: int = 80
+    n_z: int = 80
+    A_rho: float = 1.0
+    A_z: float = 1.0
+    b: float = 0.3
+    order: int = 4
+    mapping: str = 'atomic'
 
-    mathematical: np.ndarray
-    physical: np.ndarray
-    jacobian: np.ndarray
-    step: float
+    def __post_init__(self):
+        sizes = (self.n_rho, self.n_z)
+        scales = (self.A_rho, self.A_z, self.b)
+        if any(isinstance(n, bool) or not isinstance(n, Integral) or n < 6 for n in sizes):
+            raise ValueError('grid dimensions must be integers >= 6')
+        if any(not np.isfinite(a) or a <= 0 for a in scales):
+            raise ValueError('grid scales must be positive and finite')
+        if self.order not in (2, 4) or self.mapping not in ('atomic', 'plain'):
+            raise ValueError('invalid scheme')
+
+    @classmethod
+    def for_atom(cls, Z, B, n_rho=80, n_z=80, **kwargs):
+        """Optional scale estimate, not the published Be+ benchmark grid.
+
+        Shrinks the radial scale when the Landau length becomes shorter than
+        the nuclear length. Validate the resulting grid for each configuration.
+        """
+        if Z <= 0 or B < 0:
+            raise ValueError('invalid atom/field')
+        return cls(n_rho, n_z, A_rho=4 / max(Z, np.sqrt(B)), A_z=4 / Z, **kwargs)
+
+def mapping(t, A, b, kind='atomic'):
+    t = np.asarray(t, dtype=float)
+    if not np.all(np.isfinite(t)) or np.any(np.abs(t) >= 1):
+        raise ValueError('mathematical coordinates must lie in (-1, 1)')
+    if not np.isfinite(A) or A <= 0 or not np.isfinite(b) or b <= 0:
+        raise ValueError('grid scales must be positive and finite')
+    if kind not in ('atomic', 'plain'):
+        raise ValueError('unknown coordinate transformation')
+    a = np.abs(t)
+    if kind == 'plain':
+        return (A * t / (1 - t * t), A * (1 + t * t) / (1 - t * t) ** 2)
+    return (A * (a + b) * t / (1 - t * t), A * (2 * a + b * (1 + t * t)) / (1 - t * t) ** 2)
+
+
+class Axis:
+
+    def __init__(self, n, A, b, kind, radial):
+        self.n = n
+        self.radial = radial
+        # A finite outer face at t=1-1/(2N) avoids evaluating the pole.
+        # R_max grows proportionally to N, as in a run-away sequence.
+        self.tmax = 1 - 0.5 / n
+        self.h = self.tmax / n
+        self.t = (np.arange(n) + 0.5) * self.h
+        self.x, self.j = mapping(self.t, A, b, kind)
+        self.faces, self.jf = mapping(np.arange(n + 1) * self.h, A, b, kind)
+        self.w = midpoint_weights(self, A, b, kind)
+
+    @property
+    def mathematical(self):
+        return self.t
+
+    @property
+    def physical(self):
+        return self.x
+
+    @property
+    def jacobian(self):
+        return self.j
+
+    @property
+    def step(self):
+        return self.h
 
     @property
     def size(self):
-        return len(self.physical)
+        return self.n
+
+
+class Grid:
+
+    def __init__(self, settings=GridSettings()):
+        self.settings = settings
+        self.r = Axis(settings.n_rho, settings.A_rho, settings.b, settings.mapping, True)
+        self.z = Axis(settings.n_z, settings.A_z, settings.b, settings.mapping, False)
+        self.shape = (self.r.n, self.z.n)
+        self.size = self.r.n * self.z.n
+        self.rho, self.zz = [x.ravel() for x in np.meshgrid(self.r.x, self.z.x, indexing='ij')]
+        self.radius = np.hypot(self.rho, self.zz)
+        self.w = np.outer(self.r.w, self.z.w).ravel()
+        self.sqrtw = np.sqrt(self.w)
+        self._lap = {}
+
+    def laplacian(self, m, parity=1):
+        """Cached symmetric -Delta_m; see operators.finite_difference."""
+        key = (abs(m), parity)
+        if key not in self._lap:
+            self._lap[key] = build_laplacian(self, m, parity)
+        return self._lap[key]
+
+    def physical(self, q):
+        return np.asarray(q) / np.sqrt(2 * self.w)
+
+    def hamiltonian(self, Z, B, m, spin, parity=1):
+        """Convenience access to the actual one-electron operator."""
+        return build_hamiltonian(self, Z, B, m, spin, parity)
+
+
+def make_atomic_mesh(n_rho=80, n_z=80, A_rho=1.0, A_z=1.0, b=0.3,
+                     *, order=4, mapping='atomic'):
+    """Complete midpoint FD Grid, not a pair of FEM node arrays."""
+    return Grid(GridSettings(n_rho, n_z, A_rho, A_z, b, order, mapping))
 
 
 def atomic_poisson_map(t, A, b):
-    """
-    Transform mathematical coordinates into physical coordinates.
-
-    x = A * (|t| + b) * t / (1 - t^2)
-    """
-
-    t = np.asarray(t, dtype=float)
-
-    if A <= 0:
-        raise ValueError("A must be positive")
-
-    if b <= 0:
-        raise ValueError("b must be positive")
-
-    if np.any(np.abs(t) >= 1):
-        raise ValueError("All coordinates must satisfy |t| < 1")
-
-    return A * (np.abs(t) + b) * t / (1.0 - t**2)
-
+    """Physical coordinates of the Atomic Poisson transformation."""
+    return mapping(t, A, b, 'atomic')[0]
 
 
 def atomic_poisson_jacobian(t, A, b):
-    """
-    Calculate dx/dt for Atomic Poisson transformation.
-
-    J(t) = A * (b + 2|t| + b*t^2) / (1 - t^2)^2
-    """
-
-    t = np.asarray(t, dtype=float)
-
-    numerator = b + 2.0 * np.abs(t) + b * t**2
-    denominator = (1.0 - t**2)**2
-
-    return A * numerator / denominator
-
-
-
-def make_mesh(n_intervals, A, b, t_min, t_max):
-    """
-    Generate a uniform mathematical mesh and its
-    nonuniform physical counterpart.
-
-    n_intervals: number of intervals
-    A, b: Atomic Poisson parameters
-    t_min, t_max: mathematical coordinate boundaries
-    """
-
-    if n_intervals < 1:
-        raise ValueError("n_intervals must be positive")
-
-    if not (-1.0 < t_min < t_max < 1.0):
-        raise ValueError("Require -1 < t_min < t_max < 1")
-
-    t = np.linspace(t_min, t_max, n_intervals + 1)
-
-    h = (t_max - t_min) / n_intervals
-
-    x = atomic_poisson_map(t, A, b)
-    jacobian = atomic_poisson_jacobian(t, A, b)
-
-    if np.any(np.diff(x) <= 0):
-        raise RuntimeError("Physical mesh is not strictly increasing")
-
-    return Mesh1D(
-        mathematical=t,
-        physical=x,
-        jacobian=jacobian,
-        step=h
-    )
-
-
-def make_atomic_mesh(n_rho, n_z, A_rho, A_z, b,
-                     t_rho_max, t_z_max):
-    """
-    Construct cylindrical (rho, z) mesh.
-
-    rho >= 0
-    -z_max <= z <= z_max
-    """
-
-    rho_mesh = make_mesh(
-        n_intervals=n_rho,
-        A=A_rho,
-        b=b,
-        t_min=0.0,
-        t_max=t_rho_max
-    )
-
-    z_mesh = make_mesh(
-        n_intervals=n_z,
-        A=A_z,
-        b=b,
-        t_min=-t_z_max,
-        t_max=t_z_max
-    )
-
-    return rho_mesh, z_mesh
+    """Analytic derivative of the Atomic Poisson transformation."""
+    return mapping(t, A, b, 'atomic')[1]
