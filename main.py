@@ -42,6 +42,10 @@ def main():
         A_rho=1.0,
         A_z=1.0,
         b=0.3,
+
+        order=4,
+        method="fem",
+        # method="fdm"
     )
 
     # =========================================================
@@ -103,6 +107,7 @@ def main():
         n_alpha=n_orbitals_alpha,
         n_beta=n_orbitals_beta,
         sectors=virtual_sectors,
+        tol=1e-6,
     )
 
     virtual_time = time.perf_counter() - start

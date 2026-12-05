@@ -1,10 +1,12 @@
-"""Atomic grid geometry: midpoint nodes, Jacobians, weights and boundaries."""
+"""Atomic grid geometry for mapped nodal FEM or midpoint FDM."""
 from dataclasses import dataclass
+from functools import partial
 from numbers import Integral
 import numpy as np
 from operators.coefficients import midpoint_weights
 from operators.finite_difference import build_laplacian
 from operators.hamiltonian import build_hamiltonian
+from operators.fem import setup_axis
 
 
 @dataclass(frozen=True)
@@ -16,6 +18,7 @@ class GridSettings:
     b: float = 0.3
     order: int = 4
     mapping: str = 'atomic'
+    method: str = 'fem'
 
     def __post_init__(self):
         sizes = (self.n_rho, self.n_z)
@@ -24,7 +27,7 @@ class GridSettings:
             raise ValueError('grid dimensions must be integers >= 6')
         if any(not np.isfinite(a) or a <= 0 for a in scales):
             raise ValueError('grid scales must be positive and finite')
-        if self.order not in (2, 4) or self.mapping not in ('atomic', 'plain'):
+        if self.order not in (2, 4) or self.mapping not in ('atomic', 'plain') or self.method not in ('fem', 'fdm'):
             raise ValueError('invalid scheme')
 
     @classmethod
@@ -54,7 +57,7 @@ def mapping(t, A, b, kind='atomic'):
 
 class Axis:
 
-    def __init__(self, n, A, b, kind, radial):
+    def __init__(self, n, A, b, kind, radial, order=4, method='fem'):
         self.n = n
         self.radial = radial
         # A finite outer face at t=1-1/(2N) avoids evaluating the pole.
@@ -65,6 +68,8 @@ class Axis:
         self.x, self.j = mapping(self.t, A, b, kind)
         self.faces, self.jf = mapping(np.arange(n + 1) * self.h, A, b, kind)
         self.w = midpoint_weights(self, A, b, kind)
+        if method == 'fem':
+            setup_axis(self, order, partial(mapping, A=A, b=b, kind=kind))
 
     @property
     def mathematical(self):
@@ -80,6 +85,7 @@ class Axis:
 
     @property
     def step(self):
+        """Reference mathematical spacing (not local GLL node spacing)."""
         return self.h
 
     @property
@@ -91,8 +97,8 @@ class Grid:
 
     def __init__(self, settings=GridSettings()):
         self.settings = settings
-        self.r = Axis(settings.n_rho, settings.A_rho, settings.b, settings.mapping, True)
-        self.z = Axis(settings.n_z, settings.A_z, settings.b, settings.mapping, False)
+        self.r = Axis(settings.n_rho, settings.A_rho, settings.b, settings.mapping, True, settings.order, settings.method)
+        self.z = Axis(settings.n_z, settings.A_z, settings.b, settings.mapping, False, settings.order, settings.method)
         self.shape = (self.r.n, self.z.n)
         self.size = self.r.n * self.z.n
         self.rho, self.zz = [x.ravel() for x in np.meshgrid(self.r.x, self.z.x, indexing='ij')]
@@ -102,7 +108,7 @@ class Grid:
         self._lap = {}
 
     def laplacian(self, m, parity=1):
-        """Cached symmetric -Delta_m; see operators.finite_difference."""
+        """Cached symmetric -Delta_m in the chosen discretization."""
         key = (abs(m), parity)
         if key not in self._lap:
             self._lap[key] = build_laplacian(self, m, parity)
@@ -117,9 +123,9 @@ class Grid:
 
 
 def make_atomic_mesh(n_rho=80, n_z=80, A_rho=1.0, A_z=1.0, b=0.3,
-                     *, order=4, mapping='atomic'):
-    """Complete midpoint FD Grid, not a pair of FEM node arrays."""
-    return Grid(GridSettings(n_rho, n_z, A_rho, A_z, b, order, mapping))
+                     *, order=4, mapping='atomic', method='fem'):
+    """Complete weighted Grid. FEM by default; method='fdm' restores midpoint FDM."""
+    return Grid(GridSettings(n_rho, n_z, A_rho, A_z, b, order, mapping, method))
 
 
 def atomic_poisson_map(t, A, b):

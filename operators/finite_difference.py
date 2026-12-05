@@ -37,7 +37,7 @@ def axis_stiffness(axis, parity, order):
 
 
 
-def build_laplacian(grid, m, parity=1):
+def build_fd_laplacian(grid, m, parity=1):
     """Build symmetric -Delta_m in q=sqrt(2w)*u coordinates."""
     if parity not in (-1, 1):
         raise ValueError('parity must be +/-1')
@@ -49,3 +49,11 @@ def build_laplacian(grid, m, parity=1):
     lr = wr @ ar @ wr + sp.diags(m * m / grid.r.x ** 2)
     lz = wz @ az @ wz
     return (sp.kron(lr, sp.eye(grid.z.n)) + sp.kron(sp.eye(grid.r.n), lz)).tocsc()
+
+
+def build_laplacian(grid, m, parity=1):
+    """Compatibility entry point; dispatch to the selected discretization."""
+    if grid.settings.method == 'fem':
+        from operators.fem import build_laplacian as fem_laplacian
+        return fem_laplacian(grid, m, parity)
+    return build_fd_laplacian(grid, m, parity)
