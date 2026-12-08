@@ -150,7 +150,6 @@ def main(M: int | None = None):
     print(f"Alpha strings: {space.alpha.n_strings}")
     print(f"Beta strings:  {space.beta.n_strings}")
     print(f"Determinants:  {space.n_determinants}")
-    print(f"FCI blocks:    {len(space.blocks)}")
     print(f"Full dimension: {space.n_full_determinants}")
     if space.n_determinants == 0:
         raise ValueError(f"No determinants with M={space.M} in this orbital basis")
@@ -159,9 +158,11 @@ def main(M: int | None = None):
     ref_m = space.magnetic_number(*space.reference)
     print(f"UHF reference M:      {ref_m}")
     if space.contains(*space.reference):
-        print(f"UHF reference index:  {space.index(*space.reference)}")
+        print(f"UHF reference address: {space.address(*space.reference)}")
+        if M is not None:
+            print(f"UHF reference index:   {space.index(*space.reference)}")
     else:
-        print("UHF reference index:  outside selected CI sector")
+        print(f"UHF reference address: {space.address(*space.reference)} (outside selected CI sector)")
     print(f"UHF reference energy: {ref_energy:.12f} Ha")
     print(f"Reference - UHF:      {ref_energy - result.energy:+.3e} Ha")
     if abs(ref_energy - result.energy) > 1e-7:
@@ -174,14 +175,16 @@ def main(M: int | None = None):
 
     # Evaluate every determinant; retain only the ten lowest energies.
     best = heapq.nsmallest(10, diagonal_energies())
-    print(f"\n{'Rank':>4} {'Index':>8} {'Address':>8} {'Alpha':>12} {'Beta':>12} "
+    index_header = f"{'Index':>8} " if M is not None else ""
+    print(f"\n{'Rank':>4} {index_header}{'Address':>8} {'Alpha':>12} {'Beta':>12} "
           f"{'M':>4} {'Energy (Ha)':>18} {'Delta UHF (Ha)':>18}")
     for rank, (energy, i, alpha, beta) in enumerate(best, 1):
         a = format(alpha, f"0{space.n_orbitals_alpha}b")[::-1]
         b = format(beta, f"0{space.n_orbitals_beta}b")[::-1]
         address = space.address(alpha, beta)
         m = space.magnetic_number(alpha, beta)
-        print(f"{rank:4d} {i:8d} {address:8d} {a:>12} {b:>12} "
+        index_column = f"{i:8d} " if M is not None else ""
+        print(f"{rank:4d} {index_column}{address:8d} {a:>12} {b:>12} "
               f"{m:4d} {energy:18.12f} {energy-result.energy:+18.12f}")
     print("\nBit strings: first orbital on the left (PDF convention).")
     print("Diagonal energies only; not FCI eigenvalues.")

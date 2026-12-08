@@ -4,14 +4,12 @@ A string is a nonnegative Python int; bit p denotes spin-local orbital p.
 A determinant is (alpha_mask, beta_mask). The canonical fermion order is
 alpha then beta, preserving the original basis order within each spin.
 
-Addresses are zero-based, lexicographic in occupied orbital indices (PDF example); they do not depend on
-selection or magnetic symmetry. Local indices describe the actual CI vector.
-FCI uses rectangular magnetic blocks; SCI stores only selected pairs.
-Both support an optional fixed total orbital M. Z parity is not fixed.
+Addresses are zero-based, lexicographic in occupied orbital indices (PDF example).
+Unrestricted FCI uses the usual alpha-major Cartesian product: address == index.
+Fixed-M FCI stores only allowed addresses in increasing order; SCI stores selected
+pairs. Local indices in restricted spaces are compact. Z parity is not fixed.
 """
 from abc import ABC, abstractmethod
-from bisect import bisect_right
-from dataclasses import dataclass
 from math import comb
 from itertools import combinations
 from numbers import Integral
@@ -87,14 +85,6 @@ class StringSpace:
             self.address_to_index = MappingProxyType({a: i for i, a in enumerate(self.addresses)})
         self.n_strings = len(self.strings)
         self.string_m = tuple(self.magnetic_number(s) for s in self.strings)
-        groups = {}
-        positions = [0] * self.n_strings
-        for i, m in enumerate(self.string_m):
-            group = groups.setdefault(m, [])
-            positions[i] = len(group)
-            group.append(i)
-        self.groups = MappingProxyType({m: tuple(groups[m]) for m in sorted(groups)})
-        self.group_positions = tuple(positions)
 
     def validate(self, string: int) -> int:
         string = _integer(string, 'string')
@@ -242,41 +232,14 @@ class CISpace(ABC):
         return self.iter_determinants()
 
 
-@dataclass(frozen=True)
-class FCIBlock:
-    """Rectangular coefficient block; string indices refer to StringSpace."""
-    M_alpha: int
-    M_beta: int
-    alpha_indices: tuple[int, ...]
-    beta_indices: tuple[int, ...]
-    offset: int
-
-    @property
-    def M(self):
-        return self.M_alpha + self.M_beta
-
-    @property
-    def shape(self):
-        return len(self.alpha_indices), len(self.beta_indices)
-
-    @property
-    def size(self):
-        na, nb = self.shape
-        return na * nb
-
-    @property
-    def stop(self):
-        return self.offset + self.size
-
-
 class FCISpace(CISpace):
-    """All determinants, implicitly stored as rectangular magnetic blocks.
+    """Ordinary string-based FCI, without coefficient blocks.
 
-    Local vector order: blocks sorted by (total M, M_alpha, M_beta), then
-    row-major within a block. M=None includes all M; otherwise only blocks
-    with M_alpha + M_beta == M are stored. Blocks of different total M
-    cannot interact; blocks of the same total M can interact. A sector
-    absent from the orbital basis has zero determinants.
+    M=None: C[a, b] or C.ravel()[a*n_beta_strings+b], where a and b
+    are Olsen string addresses. No determinant pairs or lookup table are stored.
+
+    Fixed M: keep a compact vector in increasing global address order, with
+    an address-to-index dictionary. Global Olsen addresses remain unchanged.
     """
 
     def __init__(self, basis: OrbitalBasis, n_alpha=None, n_beta=None, *, M: int | None = None):
@@ -284,56 +247,48 @@ class FCISpace(CISpace):
         self.alpha = StringSpace(self._m_alpha, self.n_alpha)
         self.beta = StringSpace(self._m_beta, self.n_beta)
         if self.M is None:
-            keys = sorted(((a, b) for a in self.alpha.groups for b in self.beta.groups),
-                          key=lambda key: (sum(key), *key))
+            self.addresses = range(self.n_full_determinants)
+            self.address_to_index = None
+            self.n_determinants = self.n_full_determinants
         else:
-            # Directly match complementary spin-string groups, without
-            # enumerating the Cartesian product or individual determinants.
-            keys = [(a, self.M - a) for a in self.alpha.groups
-                    if self.M - a in self.beta.groups]
-        blocks = []
-        offset = 0
-        by_m = {}
-        for a, b in keys:
-            block = FCIBlock(a, b, self.alpha.groups[a], self.beta.groups[b], offset)
-            blocks.append(block)
-            by_m.setdefault(block.M, []).append(block)
-            offset = block.stop
-        self.blocks = tuple(blocks)
-        self.blocks_by_M = MappingProxyType({m: tuple(bs) for m, bs in by_m.items()})
-        self._block_by_key = {(b.M_alpha, b.M_beta): b for b in self.blocks}
-        self._offsets = tuple(b.offset for b in self.blocks)
-        self.n_determinants = offset
-        if self.M is None:
-            assert offset == self.n_full_determinants
+            # Temporary lookup only: avoid scanning the full Cartesian product.
+            # Neither CI coefficients nor determinants are stored in blocks.
+            beta_by_m = {}
+            for b, m in enumerate(self.beta.string_m):
+                beta_by_m.setdefault(m, []).append(b)
+            nb = self.beta.n_full_strings
+            self.addresses = tuple(
+                a * nb + b
+                for a, m in enumerate(self.alpha.string_m)
+                for b in beta_by_m.get(self.M - m, ())
+            )
+            self.address_to_index = MappingProxyType({
+                address: i for i, address in enumerate(self.addresses)
+            })
+            self.n_determinants = len(self.addresses)
 
     def determinant(self, index: int) -> Determinant:
         index = _checked_index(index, self.n_determinants)
-        block = self.blocks[bisect_right(self._offsets, index) - 1]
-        i, j = divmod(index - block.offset, block.shape[1])
-        return self.alpha.strings[block.alpha_indices[i]], self.beta.strings[block.beta_indices[j]]
+        return self.determinant_from_address(self.addresses[index])
+
+    def index_from_address(self, address: int) -> int:
+        """Compact vector index; equals address in unrestricted FCI."""
+        address = _checked_index(address, self.n_full_determinants, 'determinant address')
+        if self.M is None:
+            return address
+        return self.address_to_index[address]
 
     def index(self, alpha: int, beta: int) -> int:
-        i, j = self.alpha.index(alpha), self.beta.index(beta)
-        block = self._block_by_key[self.alpha.string_m[i], self.beta.string_m[j]]
-        return block.offset + self.alpha.group_positions[i] * block.shape[1] + self.beta.group_positions[j]
+        return self.index_from_address(self.address(alpha, beta))
 
     def iter_determinants(self) -> Iterator[Determinant]:
-        for block in self.blocks:
-            for i in block.alpha_indices:
-                a = self.alpha.strings[i]
-                for j in block.beta_indices:
-                    yield a, self.beta.strings[j]
-
-    def block_view(self, coefficients: np.ndarray, block: FCIBlock) -> np.ndarray:
-        """Return a zero-copy rectangular view of a flat, C-contiguous CI vector."""
-        if not isinstance(coefficients, np.ndarray) or coefficients.shape != (self.n_determinants,):
-            raise ValueError('expected a one-dimensional NumPy CI vector of matching size')
-        if not coefficients.flags.c_contiguous:
-            raise ValueError('CI vector must be contiguous')
-        if self._block_by_key.get((block.M_alpha, block.M_beta)) is not block:
-            raise ValueError('block does not belong to this CI space')
-        return coefficients[block.offset:block.stop].reshape(block.shape)
+        if self.M is None:
+            for a in self.alpha.strings:
+                for b in self.beta.strings:
+                    yield a, b
+        else:
+            for address in self.addresses:
+                yield self.determinant_from_address(address)
 
 
 class SCISpace(CISpace):

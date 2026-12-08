@@ -83,31 +83,24 @@ def test_large_strings():
     assert list(occupied_indices(1 << 129)) == [129]
 
 
-def test_fci_all_m_and_blocks():
+def test_fci_olsen_order():
     basis = basis_for([0,-1,1,0], [1,0,-1,0,2], 1, 2)
     space = FCISpace(basis)
     assert isinstance(space, CISpace)
     assert space.n_determinants == 40
-    expected = set(product(space.alpha.strings, space.beta.strings))
-    assert set(space) == expected
-    assert len(list(space)) == len(expected)
-    assert len(space.blocks_by_M) > 1
+    expected = list(product(space.alpha.strings, space.beta.strings))
+    assert list(space) == expected
+    assert space.addresses == range(40)
+    assert space.address_to_index is None
     assert not hasattr(space, 'determinants')
-    c = np.arange(space.n_determinants, dtype=float)
-    for i, (a,b) in enumerate(space):
-        assert space.index(a,b) == i
+    assert not hasattr(space, 'blocks')
+    c = np.arange(space.n_determinants).reshape(4, 10)
+    for i, (a,b) in enumerate(expected):
+        assert space.index(a,b) == space.address(a,b) == i
+        assert space.index_from_address(i) == i
         assert space.determinant(i) == (a,b)
-        assert space.determinant_from_address(space.address(a,b)) == (a,b)
-    assert {space.address(*d) for d in space} == set(range(40))
-    assert sum(b.size for b in space.blocks) == 40
-    for block in space.blocks:
-        view = space.block_view(c, block)
-        assert np.shares_memory(c, view)
-        for i,j in np.ndindex(view.shape):
-            a = space.alpha.strings[block.alpha_indices[i]]
-            b = space.beta.strings[block.beta_indices[j]]
-            assert space.magnetic_number(a,b) == block.M
-            assert view[i,j] == space.index(a,b)
+        assert space.determinant_from_address(i) == (a,b)
+        assert c[space.alpha.address(a), space.beta.address(b)] == i
 
 
 def test_selected_space():
@@ -196,26 +189,19 @@ def test_fci_fixed_m(M):
     assert list(space) == expected
     assert space.n_determinants == len(expected)
     assert space.n_full_determinants == full.n_determinants
-    assert set(space.blocks_by_M) == ({M} if expected else set())
-    c = np.arange(space.n_determinants, dtype=float)
+    assert space.addresses == tuple(full.address(*d) for d in expected)
+    assert not hasattr(space, "blocks")
     for i, d in enumerate(expected):
         assert space.index(*d) == i
         assert space.determinant(i) == d
         assert space.address(*d) == full.address(*d)
+        assert space.index_from_address(full.address(*d)) == i
     for d in full:
         assert space.determinant_from_address(full.address(*d)) == d
         assert space.contains(*d) == (full.magnetic_number(*d) == M)
         if full.magnetic_number(*d) != M:
             with pytest.raises(KeyError):
                 space.index(*d)
-    for block in space.blocks:
-        assert block.M == M
-        view = space.block_view(c, block)
-        assert np.shares_memory(c, view)
-        for i,j in np.ndindex(view.shape):
-            d = (space.alpha.strings[block.alpha_indices[i]],
-                 space.beta.strings[block.beta_indices[j]])
-            assert view[i,j] == space.index(*d)
     assert space.reference == full.reference
     assert space.contains(*space.reference) == (full.magnetic_number(*full.reference) == M)
     if not expected:
