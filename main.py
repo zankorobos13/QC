@@ -2,6 +2,12 @@ import argparse
 import time
 import heapq
 
+import numpy as np
+from scipy.linalg import eigh
+
+from ci.hamiltonian import build_ci_hamiltonian
+from ci.slater_condon import SlaterCondon
+
 from ci.space import FCISpace
 from integrals.tensor import IntegralEngine
 
@@ -14,7 +20,10 @@ from orbitals.solver import add_virtuals
 from orbitals.basis import build_orbital_basis
 
 
-def main(M: int | None = None):
+def main(M: int | None = None, n_roots: int = 5):
+    if n_roots < 1:
+        raise ValueError("n_roots must be positive")
+    total_start = time.perf_counter()
 
     # =========================================================
     # Electronic system
@@ -93,12 +102,12 @@ def main(M: int | None = None):
     print("VIRTUAL ORBITALS")
     print("=" * 60)
 
-    n_orbitals_alpha = 10
-    n_orbitals_beta = 10
+    n_orbitals_alpha = 20
+    n_orbitals_beta = 20
 
     # Select lowest-energy virtuals across the candidate sectors.
     virtual_sectors = [
-        (m, parity) for m in range(-2, 3) for parity in (1, -1)
+        (m, parity) for m in range(-3, 3) for parity in (1, -1)
     ]
 
     print(f"Alpha orbitals: {n_orbitals_alpha}")
@@ -137,12 +146,11 @@ def main(M: int | None = None):
     print(result.orbital_energies_beta)
 
     # =========================================================
-    # FCI diagonal energies (no off-diagonal coupling)
+    # Explicit FCI Hamiltonian
     # =========================================================
 
-    start = time.perf_counter()
     print("\n" + "=" * 90)
-    print("FCI DIAGONAL ENERGIES")
+    print("FCI HAMILTONIAN")
     print("=" * 90)
     space = FCISpace(basis, M=M)
     engine = IntegralEngine(basis)
@@ -154,7 +162,7 @@ def main(M: int | None = None):
     if space.n_determinants == 0:
         raise ValueError(f"No determinants with M={space.M} in this orbital basis")
 
-    ref_energy = engine.determinant_energy(space.occupied(*space.reference))
+    ref_energy = SlaterCondon(space, engine).diagonal(space.reference)
     ref_m = space.magnetic_number(*space.reference)
     print(f"UHF reference M:      {ref_m}")
     if space.contains(*space.reference):
@@ -168,12 +176,30 @@ def main(M: int | None = None):
     if abs(ref_energy - result.energy) > 1e-7:
         raise RuntimeError("Reference determinant energy disagrees with UHF")
 
+    print("Building dense CI Hamiltonian...", flush=True)
+    start = time.perf_counter()
+    H = build_ci_hamiltonian(space, engine)
+    build_time = time.perf_counter() - start
+    if not np.isfinite(H).all():
+        raise RuntimeError("Non-finite CI Hamiltonian element")
+    if space.contains(*space.reference):
+        ref_index = space.index(*space.reference)
+        if abs(H[ref_index, ref_index] - result.energy) > 1e-7:
+            raise RuntimeError("CI Hamiltonian reference diagonal disagrees with UHF")
+    else:
+        ref_index = None
+    nnz = np.count_nonzero(H)
+    print(f"Hamiltonian shape:    {H.shape}")
+    print(f"Matrix memory:        {H.nbytes / 1024**2:.3f} MiB")
+    print(f"Nonzero elements:     {nnz} ({100 * nnz / H.size:.2f}%)")
+    print(f"Hamiltonian time:     {build_time:.3f} s")
+
+    # Reuse the already computed diagonal; no second integral calculation.
     def diagonal_energies():
         for i, (alpha, beta) in enumerate(space.iter_determinants()):
-            energy = engine.determinant_energy(space.occupied(alpha, beta))
-            yield energy, i, alpha, beta
+            yield H[i, i], i, alpha, beta
 
-    # Evaluate every determinant; retain only the ten lowest energies.
+    print("\nLOWEST DETERMINANT DIAGONAL ENERGIES")
     best = heapq.nsmallest(10, diagonal_energies())
     index_header = f"{'Index':>8} " if M is not None else ""
     print(f"\n{'Rank':>4} {index_header}{'Address':>8} {'Alpha':>12} {'Beta':>12} "
@@ -187,8 +213,60 @@ def main(M: int | None = None):
         print(f"{rank:4d} {index_column}{address:8d} {a:>12} {b:>12} "
               f"{m:4d} {energy:18.12f} {energy-result.energy:+18.12f}")
     print("\nBit strings: first orbital on the left (PDF convention).")
-    print("Diagonal energies only; not FCI eigenvalues.")
-    diagonal_time = time.perf_counter() - start
+    print("Diagonal energies are not FCI eigenvalues.")
+
+    # =========================================================
+    # Dense reference eigensolver (no Davidson / sigma yet)
+    # =========================================================
+
+    print("\n" + "=" * 90)
+    print("FCI EIGENVALUES")
+    print("=" * 90)
+    start = time.perf_counter()
+    n_roots = min(n_roots, space.n_determinants)
+    energies, coefficients = eigh(H, subset_by_index=[0, n_roots - 1])
+    eig_time = time.perf_counter() - start
+    residuals = np.linalg.norm(H @ coefficients - coefficients * energies, axis=0)
+    orth_error = np.max(np.abs(coefficients.T @ coefficients - np.eye(n_roots)))
+    m_values = np.array([space.magnetic_number(*d) for d in space])
+    sectors = np.unique(m_values)
+
+    print(f"{'Root':>4} {'Energy (Ha)':>18} {'Delta E0 (Ha)':>18} "
+          f"{'Residual (Ha)':>14}  M weights")
+    for k, energy in enumerate(energies):
+        weights = coefficients[:, k]**2
+        # Degenerate eigenvectors can mix different M sectors. Report weights
+        # rather than rounding <M> to an integer and mislabeling the state.
+        sector_weights = [(int(m), float(weights[m_values == m].sum())) for m in sectors]
+        label = ", ".join(f"{m}:{w:.6f}" for m, w in sector_weights if w > 1e-8)
+        print(f"{k:4d} {energy:18.12f} {energy-energies[0]:18.12f} "
+              f"{residuals[k]:14.3e}  {label}")
+    print(f"Eigenvector orthogonality error: {orth_error:.3e}")
+    print(f"Diagonalization time:            {eig_time:.3f} s")
+    if energies[0] > H.diagonal().min() + 1e-9:
+        raise RuntimeError("Lowest CI eigenvalue exceeds the lowest diagonal")
+
+    # Show the largest ground-state determinant amplitudes.
+    c = coefficients[:, 0].copy()
+    # Fix the arbitrary overall sign for reproducible printed coefficients.
+    if c[np.argmax(np.abs(c))] < 0:
+        c *= -1
+    order = np.argsort(-np.abs(c), kind="stable")[:10]
+    print("\nDOMINANT DETERMINANTS OF ROOT 0")
+    print(f"{'Rank':>4} {index_header}{'Address':>8} {'Alpha':>12} {'Beta':>12} "
+          f"{'M':>4} {'Coefficient':>14} {'Weight (%)':>12}")
+    for rank, i in enumerate(order, 1):
+        alpha, beta = space.determinant(int(i))
+        a = format(alpha, f"0{space.n_orbitals_alpha}b")[::-1]
+        b = format(beta, f"0{space.n_orbitals_beta}b")[::-1]
+        address = space.address(alpha, beta)
+        index_column = f"{i:8d} " if M is not None else ""
+        print(f"{rank:4d} {index_column}{address:8d} {a:>12} {b:>12} "
+              f"{m_values[i]:4d} {c[i]:+14.9f} {100*c[i]**2:12.6f}")
+    if ref_index is not None:
+        print(f"UHF reference weight: {100*c[ref_index]**2:.6f}%")
+    else:
+        print("UHF reference is outside this CI sector.")
 
     # =========================================================
     # Summary
@@ -198,15 +276,24 @@ def main(M: int | None = None):
     print("SUMMARY")
     print("=" * 60)
 
-    print(f"Total energy:          {result.energy:.12f} Ha")
-    print(f"UHF time:              {uhf_time:.3f} s")
-    print(f"Virtual orbitals time: {virtual_time:.3f} s")
-    print(f"CI diagonal time:      {diagonal_time:.3f} s")
-    print(f"Total elapsed time:    {uhf_time + virtual_time + diagonal_time:.3f} s")
+    print(f"UHF energy:              {result.energy:.12f} Ha")
+    print(f"FCI energy (root 0):     {energies[0]:.12f} Ha")
+    print(f"FCI - UHF:               {energies[0]-result.energy:+.12f} Ha")
+    print(f"FCI - min(H_II):         {energies[0]-H.diagonal().min():+.12f} Ha")
+    print("FCI - UHF is a correlation energy only for the corresponding state.")
+    print(f"UHF time:                {uhf_time:.3f} s")
+    print(f"Virtual orbitals time:   {virtual_time:.3f} s")
+    print(f"CI Hamiltonian time:     {build_time:.3f} s")
+    print(f"CI diagonalization time: {eig_time:.3f} s")
+    print(f"Total elapsed time:      {time.perf_counter() - total_start:.3f} s")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="CI diagonal energies of Be+")
+    parser = argparse.ArgumentParser(description="Dense reference FCI of Be+")
     parser.add_argument("--M", "--m", type=int, default=None,
                         help="Fixed total orbital magnetic quantum number (default: all)")
-    main(M=parser.parse_args().M)
+    parser.add_argument("--roots", type=int, default=5, help="Number of lowest CI roots (default: 5)")
+    args = parser.parse_args()
+    if args.roots < 1:
+        parser.error("--roots must be positive")
+    main(M=args.M, n_roots=args.roots)
