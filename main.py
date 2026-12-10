@@ -4,6 +4,9 @@ import heapq
 
 import numpy as np
 from scipy.linalg import eigh
+from scipy.sparse.linalg import eigsh
+
+from ci.sigma.moc import MOC
 
 from ci.hamiltonian import build_ci_hamiltonian
 from ci.slater_condon import SlaterCondon
@@ -22,7 +25,8 @@ from orbitals.basis import build_orbital_basis
 
 
 def main(M: int | None = None, n_roots: int = 5, *,
-         virtual_mode: str = "confined", omega: float = 10.0, grid_size: int = 80):
+         virtual_mode: str = "confined", omega: float = 10.0, grid_size: int = 80,
+         ci_method: str = "moc"):
     if n_roots < 1:
         raise ValueError("n_roots must be positive")
     total_start = time.perf_counter()
@@ -107,12 +111,12 @@ def main(M: int | None = None, n_roots: int = 5, *,
     # Counts of VIRTUAL orbitals, not including the occupied orbitals.
     # Symmetric +/-m pairs; radial and angular coverage are explicit.
     virtual_counts = {
-        (0, 1): 4,
-        (0, -1): 3,
-        (-1, 1): 2, (1, 1): 2,
-        (-1, -1): 1, (1, -1): 1,
-        (-2, 1): 1, (2, 1): 1,
-        (-2, -1): 1, (2, -1): 1,
+        (0, 1): 10,
+        (0, -1): 6,
+        (-1, 1): 4, (1, 1): 4,
+        (-1, -1): 2, (1, -1): 2,
+        (-2, 1): 2, (2, 1): 2,
+        (-2, -1): 2, (2, -1): 2,
     }
     print(f"Virtual mode: {virtual_mode}")
     print("Calculating virtual orbitals...", flush=True)
@@ -167,7 +171,7 @@ def main(M: int | None = None, n_roots: int = 5, *,
         raise RuntimeError("Nonorthonormal CI basis")
 
     # =========================================================
-    # Explicit FCI Hamiltonian
+    # FCI operator (MOC or dense reference)
     # =========================================================
 
     print("\n" + "=" * 90)
@@ -197,28 +201,40 @@ def main(M: int | None = None, n_roots: int = 5, *,
     if abs(ref_energy - result.energy) > 1e-7:
         raise RuntimeError("Reference determinant energy disagrees with UHF")
 
-    print("Building dense CI Hamiltonian...", flush=True)
     start = time.perf_counter()
-    H = build_ci_hamiltonian(space, engine)
-    build_time = time.perf_counter() - start
-    if not np.isfinite(H).all():
-        raise RuntimeError("Non-finite CI Hamiltonian element")
-    if space.contains(*space.reference):
-        ref_index = space.index(*space.reference)
-        if abs(H[ref_index, ref_index] - result.energy) > 1e-7:
-            raise RuntimeError("CI Hamiltonian reference diagonal disagrees with UHF")
+    if ci_method == "moc":
+        print("Preparing MOC string intermediates...", flush=True)
+        moc = MOC(space, engine)
+        diagonal = moc.diagonal()
+        action = moc.aslinearoperator()
+        print(f"Alpha string Hamiltonian: {moc.H_alpha.shape}, nnz={moc.H_alpha.nnz}")
+        print(f"Beta string Hamiltonian:  {moc.H_beta.shape}, nnz={moc.H_beta.nnz}")
+        print(f"Mixed pair integrals:     {moc.mixed_integrals.nbytes / 1024**2:.3f} MiB")
+        print("Full determinant Hamiltonian: not constructed")
+    elif ci_method == "dense":
+        print("Building dense CI Hamiltonian...", flush=True)
+        H = build_ci_hamiltonian(space, engine)
+        if not np.isfinite(H).all():
+            raise RuntimeError("Non-finite CI Hamiltonian element")
+        diagonal = H.diagonal()
+        action = H
+        nnz = np.count_nonzero(H)
+        print(f"Hamiltonian shape:    {H.shape}")
+        print(f"Matrix memory:        {H.nbytes / 1024**2:.3f} MiB")
+        print(f"Nonzero elements:     {nnz} ({100 * nnz / H.size:.2f}%)")
     else:
-        ref_index = None
-    nnz = np.count_nonzero(H)
-    print(f"Hamiltonian shape:    {H.shape}")
-    print(f"Matrix memory:        {H.nbytes / 1024**2:.3f} MiB")
-    print(f"Nonzero elements:     {nnz} ({100 * nnz / H.size:.2f}%)")
-    print(f"Hamiltonian time:     {build_time:.3f} s")
+        raise ValueError("unknown CI method")
+    build_time = time.perf_counter() - start
+    if not np.isfinite(diagonal).all():
+        raise RuntimeError("Non-finite CI diagonal")
+    ref_index = space.index(*space.reference) if space.contains(*space.reference) else None
+    if ref_index is not None and abs(diagonal[ref_index] - result.energy) > 1e-7:
+        raise RuntimeError("CI Hamiltonian reference diagonal disagrees with UHF")
+    print(f"CI preparation time: {build_time:.3f} s")
 
-    # Reuse the already computed diagonal; no second integral calculation.
     def diagonal_energies():
         for i, (alpha, beta) in enumerate(space.iter_determinants()):
-            yield H[i, i], i, alpha, beta
+            yield diagonal[i], i, alpha, beta
 
     print("\nLOWEST DETERMINANT DIAGONAL ENERGIES")
     best = heapq.nsmallest(10, diagonal_energies())
@@ -237,7 +253,7 @@ def main(M: int | None = None, n_roots: int = 5, *,
     print("Diagonal energies are not FCI eigenvalues.")
 
     # =========================================================
-    # Dense reference eigensolver (no Davidson / sigma yet)
+    # Iterative ARPACK eigensolver (temporary until Davidson) or dense reference
     # =========================================================
 
     print("\n" + "=" * 90)
@@ -245,9 +261,24 @@ def main(M: int | None = None, n_roots: int = 5, *,
     print("=" * 90)
     start = time.perf_counter()
     n_roots = min(n_roots, space.n_determinants)
-    energies, coefficients = eigh(H, subset_by_index=[0, n_roots - 1])
+    if ci_method == "dense":
+        energies, coefficients = eigh(H, subset_by_index=[0, n_roots - 1])
+    elif space.n_determinants == 1:
+        energies, coefficients = diagonal.copy(), np.ones((1, 1))
+    else:
+        if n_roots >= space.n_determinants:
+            raise ValueError("MOC eigsh requires roots < CI dimension; use --ci-method dense for all roots")
+        # Random start spans all magnetic sectors when M is unrestricted.
+        v0 = np.random.default_rng(2026).normal(size=space.n_determinants)
+        energies, coefficients = eigsh(action, k=n_roots, which="SA", tol=1e-11, v0=v0)
+        order = np.argsort(energies)
+        energies, coefficients = energies[order], coefficients[:, order]
     eig_time = time.perf_counter() - start
-    residuals = np.linalg.norm(H @ coefficients - coefficients * energies, axis=0)
+    residuals = np.linalg.norm(action @ coefficients - coefficients * energies, axis=0)
+    if np.max(residuals) > 1e-8:
+        raise RuntimeError("CI eigenpair residual exceeds 1e-8 Ha")
+    if ci_method == "moc":
+        print(f"Cached mixed string matrices: {moc.cached_bytes / 1024**2:.3f} MiB")
     orth_error = np.max(np.abs(coefficients.T @ coefficients - np.eye(n_roots)))
     m_values = np.array([space.magnetic_number(*d) for d in space])
     sectors = np.unique(m_values)
@@ -264,7 +295,7 @@ def main(M: int | None = None, n_roots: int = 5, *,
               f"{residuals[k]:14.3e}  {label}")
     print(f"Eigenvector orthogonality error: {orth_error:.3e}")
     print(f"Diagonalization time:            {eig_time:.3f} s")
-    if energies[0] > H.diagonal().min() + 1e-9:
+    if energies[0] > diagonal.min() + 1e-9:
         raise RuntimeError("Lowest CI eigenvalue exceeds the lowest diagonal")
 
     # Show the largest ground-state determinant amplitudes.
@@ -300,17 +331,17 @@ def main(M: int | None = None, n_roots: int = 5, *,
     print(f"UHF energy:              {result.energy:.12f} Ha")
     print(f"FCI energy (root 0):     {energies[0]:.12f} Ha")
     print(f"FCI - UHF:               {energies[0]-result.energy:+.12f} Ha")
-    print(f"FCI - min(H_II):         {energies[0]-H.diagonal().min():+.12f} Ha")
+    print(f"FCI - min(H_II):         {energies[0]-diagonal.min():+.12f} Ha")
     print("FCI - UHF is a correlation energy only for the corresponding state.")
     print(f"UHF time:                {uhf_time:.3f} s")
     print(f"Virtual orbitals time:   {virtual_time:.3f} s")
-    print(f"CI Hamiltonian time:     {build_time:.3f} s")
+    print(f"CI preparation time:     {build_time:.3f} s")
     print(f"CI diagonalization time: {eig_time:.3f} s")
     print(f"Total elapsed time:      {time.perf_counter() - total_start:.3f} s")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Dense reference FCI of Be+")
+    parser = argparse.ArgumentParser(description="Direct MOC or dense reference FCI of Be+")
     parser.add_argument("--M", "--m", type=int, default=None,
                         help="Fixed total orbital magnetic quantum number (default: all)")
     parser.add_argument("--roots", type=int, default=5, help="Number of lowest CI roots (default: 5)")
@@ -320,8 +351,10 @@ if __name__ == "__main__":
                         help="Auxiliary harmonic frequency (atomic units)")
     parser.add_argument("--grid-size", type=int, default=80,
                         help="Number of grid nodes per axis")
+    parser.add_argument("--ci-method", choices=("moc", "dense"), default="moc",
+                        help="CI contraction/eigensolver (default: matrix-free MOC + ARPACK)")
     args = parser.parse_args()
     if args.roots < 1:
         parser.error("--roots must be positive")
     main(M=args.M, n_roots=args.roots, virtual_mode=args.virtual_mode,
-         omega=args.omega, grid_size=args.grid_size)
+         omega=args.omega, grid_size=args.grid_size, ci_method=args.ci_method)
