@@ -1,4 +1,4 @@
-"""Sector-labelled orbitals and the canonical UHF spin-orbital basis."""
+"""Sector-labelled orbitals and the orthonormal UHF-based spin-orbital basis."""
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import numpy as np
@@ -19,7 +19,10 @@ class Orbital:
 
 @dataclass(frozen=True)
 class OrbitalBasis:
-    """Canonical spin-orbital basis of a converged UHF result.
+    """Orthonormal spin-orbital basis of a converged UHF result.
+
+    Virtuals may be full-grid canonical or semicanonical in a retained
+    correlation subspace.
 
     Uses the same discrete Hamiltonian and Poisson operator as SCF.
     No spin or magnetic sectors are mixed during projection.

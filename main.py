@@ -17,10 +17,12 @@ from scf.system import ElectronicSystem, Configuration
 from scf.uhf import run_uhf
 
 from orbitals.solver import add_virtuals
+from orbitals.virtuals import add_correlation_virtuals
 from orbitals.basis import build_orbital_basis
 
 
-def main(M: int | None = None, n_roots: int = 5):
+def main(M: int | None = None, n_roots: int = 5, *,
+         virtual_mode: str = "confined", omega: float = 10.0, grid_size: int = 80):
     if n_roots < 1:
         raise ValueError("n_roots must be positive")
     total_start = time.perf_counter()
@@ -30,8 +32,8 @@ def main(M: int | None = None, n_roots: int = 5):
     # =========================================================
 
     system = ElectronicSystem(
-        Z=4,
-        B=0.0,
+        Z=3,
+        B=1.0,
         n_alpha=1,
         n_beta=2,
     )
@@ -51,8 +53,8 @@ def main(M: int | None = None, n_roots: int = 5):
     # =========================================================
 
     mesh = make_atomic_mesh(
-        n_rho=80,
-        n_z=80,
+        n_rho=grid_size,
+        n_z=grid_size,
         A_rho=1.0,
         A_z=1.0,
         b=0.3,
@@ -102,28 +104,35 @@ def main(M: int | None = None, n_roots: int = 5):
     print("VIRTUAL ORBITALS")
     print("=" * 60)
 
-    n_orbitals_alpha = 20
-    n_orbitals_beta = 20
-
-    # Select lowest-energy virtuals across the candidate sectors.
-    virtual_sectors = [
-        (m, parity) for m in range(-3, 3) for parity in (1, -1)
-    ]
-
-    print(f"Alpha orbitals: {n_orbitals_alpha}")
-    print(f"Beta orbitals:  {n_orbitals_beta}")
-    print(f"Sectors:        {virtual_sectors}")
+    # Counts of VIRTUAL orbitals, not including the occupied orbitals.
+    # Symmetric +/-m pairs; radial and angular coverage are explicit.
+    virtual_counts = {
+        (0, 1): 4,
+        (0, -1): 3,
+        (-1, 1): 2, (1, 1): 2,
+        (-1, -1): 1, (1, -1): 1,
+        (-2, 1): 1, (2, 1): 1,
+        (-2, -1): 1, (2, -1): 1,
+    }
+    print(f"Virtual mode: {virtual_mode}")
     print("Calculating virtual orbitals...", flush=True)
-
     start = time.perf_counter()
-
-    add_virtuals(
-        result,
-        n_alpha=n_orbitals_alpha,
-        n_beta=n_orbitals_beta,
-        sectors=virtual_sectors,
-        tol=1e-6,
-    )
+    if virtual_mode == "confined":
+        print(f"Auxiliary omega: {omega:g} a.u.")
+        if n_roots > 1:
+            print("Note: compact basis is optimized for ground-state correlation; "
+                  "excited states require additional diffuse virtuals.")
+        print(f"Virtual counts per spin: {virtual_counts}")
+        add_correlation_virtuals(result, virtual_counts, omega=omega)
+    elif virtual_mode == "canonical":
+        # Original global energy selection, retained for comparison.
+        add_virtuals(result, n_alpha=20, n_beta=20,
+                     sectors=[(m, p) for m in range(-3, 4) for p in (1, -1)],
+                     tol=1e-6)
+    else:
+        raise ValueError("unknown virtual mode")
+    print(f"Alpha orbitals: {len(result.orbital_energies_alpha)}")
+    print(f"Beta orbitals:  {len(result.orbital_energies_beta)}")
 
     virtual_time = time.perf_counter() - start
 
@@ -144,6 +153,18 @@ def main(M: int | None = None, n_roots: int = 5):
 
     print("\nBeta orbital energies:")
     print(result.orbital_energies_beta)
+
+    print("\nORBITAL DETAILS (physical Fock energies)")
+    print(f"{'Index':>5} {'Spin':>5} {'m':>3} {'Parity':>6} {'Occ':>4} "
+          f"{'Energy (Ha)':>16} {'<r> (a0)':>12}")
+    for i, o in enumerate(basis.orbitals):
+        radius = np.dot(o.q**2, result.grid.radius)
+        print(f"{i:5d} {o.sector.spin:5d} {o.sector.m:3d} {o.sector.parity:6d} "
+              f"{int(o.occupied):4d} {o.energy:16.8f} {radius:12.6f}")
+    overlap_error = np.max(np.abs(basis.overlap() - np.eye(basis.n_orbitals)))
+    print(f"Basis orthonormality error: {overlap_error:.3e}")
+    if overlap_error > 1e-9:
+        raise RuntimeError("Nonorthonormal CI basis")
 
     # =========================================================
     # Explicit FCI Hamiltonian
@@ -293,7 +314,14 @@ if __name__ == "__main__":
     parser.add_argument("--M", "--m", type=int, default=None,
                         help="Fixed total orbital magnetic quantum number (default: all)")
     parser.add_argument("--roots", type=int, default=5, help="Number of lowest CI roots (default: 5)")
+    parser.add_argument("--virtual-mode", choices=("confined", "canonical"),
+                        default="confined", help="Virtual orbital construction")
+    parser.add_argument("--omega", type=float, default=10.0,
+                        help="Auxiliary harmonic frequency (atomic units)")
+    parser.add_argument("--grid-size", type=int, default=80,
+                        help="Number of grid nodes per axis")
     args = parser.parse_args()
     if args.roots < 1:
         parser.error("--roots must be positive")
-    main(M=args.M, n_roots=args.roots)
+    main(M=args.M, n_roots=args.roots, virtual_mode=args.virtual_mode,
+         omega=args.omega, grid_size=args.grid_size)
