@@ -24,21 +24,17 @@ def main(field=0, grid_size=44, omega=3.4124, core=6, target=20):
 
     # Virtual counts per spin by |m| and z parity (even, odd).
     profile = [
-        (70, 55),  # |m| = 0
-        (35, 30),  # |m| = 1
-        (16, 13),  # |m| = 2
-        (7,   5),  # |m| = 3
-        (3,   2),  # |m| = 4
-        (2,   1),  # |m| = 5
+        (45, 36,  5.0),  # |m| = 0
+        (27, 23,  5.0),  # |m| = 1
+        (18, 15, 12.0),  # |m| = 2
+        (12,  9, 18.0),  # |m| = 3
+        (8,   6, 22.0),  # |m| = 4
+        (5,   3, 25.0),  # |m| = 5
+        (3,   2, 28.0),  # |m| = 6
     ]
-    m_max = len(profile) - 1
 
-    counts = {
-        (m, p): profile[abs(m)][j]
-        for m in range(-m_max, m_max + 1)
-        for j, p in enumerate((1, -1))
-    }
-    add_correlation_virtuals(hf, counts, omega=omega)
+    add_correlation_virtuals(hf, profile=profile)
+    
     basis = build_orbital_basis(hf)
     engine = IntegralEngine(basis, cache_size=16384)
     space = SCISpace(basis, M=0, determinants=[])
