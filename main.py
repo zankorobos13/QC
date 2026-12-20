@@ -1,4 +1,3 @@
-"""He 1s². FEM UHF → ASCI + EN-PT2."""
 import argparse
 from time import perf_counter
 
@@ -12,12 +11,12 @@ from scf.system import Configuration, ElectronicSystem
 from scf.uhf import run_uhf
 
 
-def main(field=0, grid_size=80, omega=2.0, core=100, target=1000):
+def main(field=0, grid_size=44, omega=3.4124, core=6, target=20):
     start = perf_counter()
-    system = ElectronicSystem(2, 1, 1, B=field)
-    config = Configuration(alpha=[(0, 1, 0)], beta=[(0, 1, 0)])
+    system = ElectronicSystem(3, 1, 2, B=field)
+    config = Configuration(alpha=[(0, 1, 0)], beta=[(0, 1, 0), (0, 1, 1)])
     grid = make_atomic_mesh(grid_size, grid_size)
-    print(f"He 1s²   B={field:g}   M=0   FEM {grid_size}×{grid_size}", flush=True)
+    print(f"Li 1s2 2s1   B={field:g}   M=0   FEM {grid_size}×{grid_size}", flush=True)
     hf = run_uhf(system, grid, configuration=config, max_iterations=150)
     if not hf.converged:
         raise RuntimeError("UHF did not converge")
@@ -25,13 +24,13 @@ def main(field=0, grid_size=80, omega=2.0, core=100, target=1000):
 
     # Virtual counts per spin by |m| and z parity (even, odd).
     profile = [
-        (34, 30),  # |m| = 0
-        (17, 14),  # |m| = 1
-        (9, 8),    # |m| = 2
-        (5, 4),    # |m| = 3
-        (3, 2),    # |m| = 4
+        (70, 55),  # |m| = 0
+        (35, 30),  # |m| = 1
+        (16, 13),  # |m| = 2
+        (7,   5),  # |m| = 3
+        (3,   2),  # |m| = 4
+        (2,   1),  # |m| = 5
     ]
-
     m_max = len(profile) - 1
 
     counts = {
@@ -44,7 +43,7 @@ def main(field=0, grid_size=80, omega=2.0, core=100, target=1000):
     engine = IntegralEngine(basis, cache_size=16384)
     space = SCISpace(basis, M=0, determinants=[])
     seed = space.with_determinants([space.reference])
-    result = asci(seed, engine, core_dets=core, target_dets=target, verbose=True)
+    result = asci(seed, engine, core_dets=core, target_dets=target, verbose=True, sigma="hz")
     if not result.converged:
         raise RuntimeError(f"ASCI did not converge: {result.stop_reason}")
 
@@ -58,8 +57,8 @@ def main(field=0, grid_size=80, omega=2.0, core=100, target=1000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--field", type=float, default=0)
-    parser.add_argument("--grid-size", type=int, default=80)
-    parser.add_argument("--omega", type=float, default=2.0)
-    parser.add_argument("--core", type=int, default=100)
-    parser.add_argument("--target", type=int, default=1000)
+    parser.add_argument("--grid-size", type=int, default=44)
+    parser.add_argument("--omega", type=float, default=3.4124)
+    parser.add_argument("--core", type=int, default=6)
+    parser.add_argument("--target", type=int, default=20)
     main(**vars(parser.parse_args()))

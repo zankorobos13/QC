@@ -53,6 +53,11 @@ PUBLISHED = {'he-triplet': {0: -2.175220, 1: -2.650655, 2: -2.999708,
 
 def check_fci(result, engine, *, dense_only=False):
     """Compare with dense H and optionally MOC in the same M=0, even-parity sector."""
+    return check_fci_many([result], engine, dense_only=dense_only)[0]
+
+
+def check_fci_many(results, engine, *, dense_only=False):
+    """Reuse one dense reference and FCI diagonalization for multiple selections."""
     basis = engine.basis
     space = FCISpace(basis, M=0)
     even = np.array([i for i, d in enumerate(space)
@@ -74,6 +79,13 @@ def check_fci(result, engine, *, dense_only=False):
         if not root.converged:
             raise RuntimeError('MOC Davidson did not converge')
         errors['moc_minus_dense'] = float(root.energies[0] - E)
+    return [_check_selected(r, sector, H, E, space.n_determinants, errors.copy())
+            for r in results]
+
+
+def _check_selected(result, sector, H, E, n_fci, errors):
+    if result.space.basis is not sector.basis:
+        raise ValueError('FCI and SCI must use the same orbital basis')
     V = np.array([sector.index(*d) for d in result.space])
     Q = np.setdiff1d(np.arange(len(H)), V)
     Hv = H[np.ix_(V, V)]
@@ -84,13 +96,13 @@ def check_fci(result, engine, *, dense_only=False):
     errors['pt2_minus_dense_formula'] = float(result.pt2.energy_pt2 - e2)
     if max(map(abs, errors.values())) > 1e-9:
         raise RuntimeError(f'FCI validation failed: {errors}')
-    return dict(n_fci_even=len(even), n_fci_M0=space.n_determinants, energy_fci=float(E),
+    return dict(n_fci_even=len(H), n_fci_M0=n_fci, energy_fci=float(E),
                 var_minus_fci=float(result.energy-E),
                 total_minus_fci=float(result.pt2.energy_total-E), **errors)
 
 
 def run(atom, field, grid, profile, target, core, *, method='asci', buckets=1,
-        omega=1., verify=False, verify_dense=False, cache_mib=1280, verbose=False):
+        omega=1., verify=False, verify_dense=False, cache_mib=1280, verbose=False, sigma='selected'):
     """Run a single even M=0 sector. Energies include spin Zeeman, in Ha."""
     if verify and profile not in ('small', 'confined'):
         raise ValueError('use --verify only with small or confined')
@@ -118,10 +130,10 @@ def run(atom, field, grid, profile, target, core, *, method='asci', buckets=1,
     s = SCISpace(basis, M=0, determinants=[])
     seed = s.with_determinants([s.reference])
     result = asci(seed, engine, target_dets=target, core_dets=core, method=method,
-                  buckets=buckets, verbose=verbose)
+                  buckets=buckets, verbose=verbose, sigma=sigma)
     elapsed = perf_counter()-start
     ref = PUBLISHED.get(atom, {}).get(field)
-    report = dict(atom=atom, system=asdict(system), configuration=asdict(config),
+    report = dict(atom=atom, sigma=sigma, system=asdict(system), configuration=asdict(config),
                   M=0, z_parity=1, grid=grid, A_rho=1.5, A_z=3., b=.12, order=4,
                   profile=profile, counts=list(counts.items()),
                   omega=omega, virtuals_per_active_spin=sum(counts.values()),
@@ -152,6 +164,7 @@ def main():
     parser.add_argument('--profile', choices=PROFILES, default='fem188')
     parser.add_argument('--target', type=int, default=180)
     parser.add_argument('--core', type=int, default=32)
+    parser.add_argument('--sigma', choices=['selected', 'moc', 'hz'], default='selected')
     parser.add_argument('--method', choices=['asci', 'nested'], default='asci')
     parser.add_argument('--buckets', type=int, default=1)
     parser.add_argument('--omega', type=float, default=1.)

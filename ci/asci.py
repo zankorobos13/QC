@@ -13,7 +13,9 @@ import numpy as np
 from ci.davidson import davidson
 from ci.pt2 import PT2Result, en_pt2
 from ci.selection import select, transfer
+from ci.sigma.hz import HZ
 from ci.sigma.selected import SelectedSigma
+from ci.sigma.selected_moc import SelectedMOC
 from ci.space import SCISpace
 from integrals.tensor import IntegralEngine
 
@@ -58,9 +60,11 @@ class _Memoized:
 def asci(space: SCISpace, engine=None, *, target_dets=100, core_dets=30,
          method='asci', n_add=20, max_iterations=20, davidson_tol=1e-9,
          min_gap=1e-10, buckets=1, cache_bytes=64 * 1024**2,
-         scalar_cache=65536, verbose=False) -> SCIResult:
+         scalar_cache=65536, verbose=False, sigma='selected') -> SCIResult:
     """Solve the lowest root reachable from the supplied nonempty selection.
 
+    sigma='selected', 'moc' or 'hz' chooses the projected Davidson action.
+    Selection and full-vector EN-PT2 are identical for all three choices.
     method='asci' replaces determinants until the set is stationary.
     method='nested' adds up to n_add by |EN contribution| per step.
     Check stop_reason and vary target/core sizes for truncation convergence.
@@ -75,6 +79,10 @@ def asci(space: SCISpace, engine=None, *, target_dets=100, core_dets=30,
             raise ValueError(f'invalid {name}')
     if target_dets < space.n_determinants:
         raise ValueError('target_dets smaller than initial selection')
+    operators = {'selected': SelectedSigma, 'moc': SelectedMOC, 'hz': HZ}
+    if not isinstance(sigma, str) or sigma.lower() not in operators:
+        raise ValueError("sigma must be 'selected', 'moc' or 'hz'")
+    operator = operators[sigma.lower()]
     if method not in ('asci', 'nested'):
         raise ValueError('unknown selection method')
     if not np.isfinite(min_gap) or min_gap <= 0:
@@ -86,7 +94,7 @@ def asci(space: SCISpace, engine=None, *, target_dets=100, core_dets=30,
     previous = None
     for k in range(1, max_iterations + 1):
         start = perf_counter()
-        op = SelectedSigma(space, engine, cache_bytes=cache_bytes)
+        op = operator(space, engine, cache_bytes=cache_bytes)
         prepared = perf_counter()
         root = davidson(op, op.diagonal(), initial=guess, tol=davidson_tol)
         c = root.coefficients[:, 0].copy()
